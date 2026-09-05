@@ -1,0 +1,10 @@
+complete -c holyp -s h -l help -d 'Show help'
+complete -c holyp -s V -l version -d 'Show version'
+complete -c holyp -s e -l eval -d 'Eval a snippet'
+complete -c holyp -s b -l bytecode -d 'Dump bytecode'
+complete -c holyp -l ast -d 'Dump AST'
+complete -c holyp -s d -l debug -d 'Step debugger'
+complete -c holyp -s i -l repl -d 'Start REPL'
+complete -c holyp -a test -d 'Run .HC tests in a directory'
+complete -c holyp -a bench -d 'Time compile and run'
+complete -c holyp -F

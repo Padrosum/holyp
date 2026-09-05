@@ -1,0 +1,1609 @@
+use crate::ast::*;
+use crate::error::{Error, Result, Span};
+use crate::layout::{self, Layout};
+use crate::value::{Chunk, Function, Op, SlotForm, SlotInfo, TypeTag, Value};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+struct Local {
+    name: String,
+    depth: i32,
+    ty: Ty,
+    slot: u16,
+}
+
+struct LoopCtx {
+    break_jumps: Vec<usize>,
+}
+
+#[derive(Clone)]
+struct FnInfo {
+    arity: u8,
+    variadic: bool,
+    defaults: Vec<Option<Expr>>,
+}
+
+pub struct Compiler {
+    chunk: Chunk,
+    locals: Vec<Local>,
+    scope_depth: i32,
+    loops: Vec<LoopCtx>,
+    labels: HashMap<String, usize>,
+    pending_gotos: Vec<(String, usize, Span)>,
+    functions: HashMap<String, FnInfo>,
+    natives: HashMap<String, FnInfo>,
+    layouts: HashMap<String, Layout>,
+    compiled_fns: HashMap<String, Rc<Function>>,
+    defined_fns: HashSet<String>,
+    global_slots: HashMap<String, SlotInfo>,
+    global_types: HashMap<String, Ty>,
+    global_size: u32,
+    slots: Vec<SlotInfo>,
+    frame_top: u32,
+    frame_size: u32,
+    last_class: Option<String>,
+    local_names: Vec<String>,
+}
+
+pub struct Compiled {
+    pub script: Rc<Function>,
+    pub functions: HashMap<String, Rc<Function>>,
+    pub global_slots: HashMap<String, SlotInfo>,
+    pub global_size: u32,
+}
+
+impl Compiler {
+    fn new_fn() -> Self {
+        let mut natives = HashMap::new();
+        for (n, a, v) in native_sigs() {
+            natives.insert(
+                n.to_string(),
+                FnInfo {
+                    arity: a,
+                    variadic: v,
+                    defaults: vec![],
+                },
+            );
+        }
+        Self {
+            chunk: Chunk::new(),
+            locals: Vec::new(),
+            scope_depth: 0,
+            loops: Vec::new(),
+            labels: HashMap::new(),
+            pending_gotos: Vec::new(),
+            functions: HashMap::new(),
+            natives,
+            layouts: HashMap::new(),
+            compiled_fns: HashMap::new(),
+            defined_fns: HashSet::new(),
+            global_slots: HashMap::new(),
+            global_types: HashMap::new(),
+            global_size: 0,
+            slots: Vec::new(),
+            frame_top: 0,
+            frame_size: 0,
+            last_class: None,
+            local_names: Vec::new(),
+        }
+    }
+
+    pub fn compile(program: &Program) -> Result<Compiled> {
+        let mut c = Self::new_fn();
+
+        for item in &program.items {
+            match item {
+                Item::Class(cl) => {
+                    let layout = layout::layout_from_decl(cl, &c.layouts);
+                    c.layouts.insert(cl.name.clone(), layout);
+                }
+                Item::Function(f) => {
+                    if f.body.is_some() || !c.functions.contains_key(&f.name) {
+                        c.functions.insert(
+                            f.name.clone(),
+                            FnInfo {
+                                arity: f.params.len() as u8,
+                                variadic: f.variadic,
+                                defaults: f.params.iter().map(|p| p.default.clone()).collect(),
+                            },
+                        );
+                    }
+                    if f.body.is_some() {
+                        c.defined_fns.insert(f.name.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        for item in &program.items {
+            if let Item::Stmt(Stmt::Var(decl)) = item {
+                for v in &decl.vars {
+                    let ty = global_var_ty(v);
+                    c.add_global(v.name.clone(), ty);
+                }
+            }
+        }
+
+        for item in &program.items {
+            if let Item::Function(f) = item
+                && f.body.is_some()
+            {
+                let compiled = compile_function(
+                    f,
+                    &c.functions,
+                    &c.natives,
+                    &c.defined_fns,
+                    &c.layouts,
+                    &c.global_slots,
+                    &c.global_types,
+                )?;
+                c.compiled_fns.insert(f.name.clone(), compiled);
+            }
+        }
+
+        for item in &program.items {
+            match item {
+                Item::Stmt(s) => c.compile_stmt(s)?,
+                Item::Function(_) | Item::Class(_) | Item::Include { .. } => {}
+            }
+        }
+
+        let span = Span::new("<script>", 1, 1);
+        c.chunk.emit(Op::Nil, span.clone());
+        c.chunk.emit(Op::Return, span);
+        c.patch_gotos()?;
+
+        let script = Rc::new(Function {
+            name: "<script>".into(),
+            arity: 0,
+            variadic: false,
+            chunk: c.chunk,
+            frame_size: c.frame_size,
+            slots: c.slots,
+            local_names: c.local_names,
+        });
+
+        Ok(Compiled {
+            script,
+            functions: c.compiled_fns,
+            global_slots: c.global_slots,
+            global_size: c.global_size,
+        })
+    }
+
+    fn emit(&mut self, op: Op, span: Span) {
+        self.chunk.emit(op, span);
+    }
+
+    fn emit_const(&mut self, v: Value, span: Span) {
+        let i = self.chunk.add_const(v);
+        self.emit(Op::Const(i), span);
+    }
+
+    fn begin_scope(&mut self) {
+        self.scope_depth += 1;
+    }
+
+    fn end_scope(&mut self, _span: &Span) {
+        self.scope_depth -= 1;
+        while self
+            .locals
+            .last()
+            .is_some_and(|l| l.depth > self.scope_depth)
+        {
+            self.locals.pop();
+        }
+    }
+
+    fn add_local(&mut self, name: String, ty: Ty) -> u16 {
+        let (size, stride, form, tag, signed) = self.slot_parts(&ty);
+        let align = size.clamp(1, 8);
+        self.frame_top = layout::align_up(self.frame_top, align);
+        let offset = self.frame_top;
+        self.frame_top += size.max(1);
+        self.frame_size = self.frame_size.max(self.frame_top);
+        let slot = self.slots.len() as u16;
+        self.slots.push(SlotInfo {
+            offset,
+            size: size.max(1),
+            stride,
+            tag,
+            form,
+            signed,
+        });
+        self.locals.push(Local {
+            name: name.clone(),
+            depth: self.scope_depth,
+            ty,
+            slot,
+        });
+        if self.local_names.len() <= slot as usize {
+            self.local_names.resize(slot as usize + 1, String::new());
+        }
+        self.local_names[slot as usize] = name;
+        slot
+    }
+
+    fn add_global(&mut self, name: String, ty: Ty) {
+        if self.global_slots.contains_key(&name) {
+            return;
+        }
+        let (size, stride, form, tag, signed) = self.slot_parts(&ty);
+        let align = size.clamp(1, 8);
+        self.global_size = layout::align_up(self.global_size, align);
+        let offset = self.global_size;
+        self.global_size += size.max(1);
+        self.global_slots.insert(
+            name.clone(),
+            SlotInfo {
+                offset,
+                size: size.max(1),
+                stride,
+                tag,
+                form,
+                signed,
+            },
+        );
+        self.global_types.insert(name, ty);
+    }
+
+    fn slot_parts(&self, ty: &Ty) -> (u32, u32, SlotForm, TypeTag, bool) {
+        let size = layout::ty_size(ty, &self.layouts);
+        let stride = layout::ty_stride(ty, &self.layouts);
+        let signed = layout::ty_signed(ty);
+        let tag = TypeTag::from_ty(ty);
+        let form = match ty {
+            Ty::Ptr(_) | Ty::Array(_, None) => SlotForm::Ptr,
+            Ty::Array(_, Some(_)) => SlotForm::Array,
+            Ty::Class(_) => SlotForm::Aggr,
+            _ => SlotForm::Scalar,
+        };
+        (size, stride, form, tag, signed)
+    }
+
+    fn resolve_local(&self, name: &str) -> Option<u16> {
+        for loc in self.locals.iter().rev() {
+            if loc.name == name {
+                return Some(loc.slot);
+            }
+        }
+        None
+    }
+
+    fn local_ty(&self, slot: u16) -> Option<&Ty> {
+        self.locals.iter().find(|l| l.slot == slot).map(|l| &l.ty)
+    }
+
+    fn compile_stmt(&mut self, stmt: &Stmt) -> Result<()> {
+        match stmt {
+            Stmt::Empty => Ok(()),
+            Stmt::Block(ss) => {
+                let span = Span::new("<block>", 1, 1);
+                self.begin_scope();
+                for s in ss {
+                    self.compile_stmt(s)?;
+                }
+                self.end_scope(&span);
+                Ok(())
+            }
+            Stmt::Var(decl) => self.compile_var_decl(decl),
+            Stmt::Expr(e) => {
+                self.compile_expr(e, false)?;
+                self.emit(Op::Pop, e.span());
+                Ok(())
+            }
+            Stmt::Print { fmt, args, span } => {
+                if let Some(f) = fmt {
+                    self.compile_expr(f, false)?;
+                } else {
+                    self.emit_const(Value::Str("".into()), span.clone());
+                }
+                for a in args {
+                    self.compile_expr(a, false)?;
+                }
+                self.emit(Op::Print(args.len() as u8), span.clone());
+                Ok(())
+            }
+            Stmt::PutChars(e) => {
+                self.compile_expr(e, false)?;
+                self.emit(Op::PutChars, e.span());
+                Ok(())
+            }
+            Stmt::If {
+                cond,
+                then_b,
+                else_b,
+            } => self.compile_if(cond, then_b, else_b.as_deref()),
+            Stmt::While { cond, body } => self.compile_while(cond, body),
+            Stmt::DoWhile { body, cond } => self.compile_do_while(body, cond),
+            Stmt::For {
+                init,
+                cond,
+                incr,
+                body,
+            } => self.compile_for(init.as_deref(), cond.as_ref(), incr.as_ref(), body),
+            Stmt::Switch {
+                expr, cases, span, ..
+            } => self.compile_switch(expr, cases, span),
+            Stmt::Return(e) => {
+                let span = Span::new("<return>", 1, 1);
+                if let Some(e) = e {
+                    self.compile_expr(e, false)?;
+                    self.emit(Op::Return, e.span());
+                } else {
+                    self.emit(Op::Nil, span.clone());
+                    self.emit(Op::Return, span);
+                }
+                Ok(())
+            }
+            Stmt::Break => {
+                let span = Span::new("<break>", 1, 1);
+                let Some(loop_ctx) = self.loops.last_mut() else {
+                    return Err(Error::msg("`break` outside loop/switch"));
+                };
+                let at = self.chunk.len();
+                self.chunk.emit(Op::Jump(0xFFFF), span);
+                loop_ctx.break_jumps.push(at);
+                Ok(())
+            }
+            Stmt::Goto(name) => {
+                let span = Span::new("<goto>", 1, 1);
+                if let Some(&ip) = self.labels.get(name) {
+                    self.emit(Op::Jump(ip as u16), span);
+                } else {
+                    let at = self.chunk.len();
+                    self.emit(Op::Jump(0xFFFF), span.clone());
+                    self.pending_gotos.push((name.clone(), at, span));
+                }
+                Ok(())
+            }
+            Stmt::Label(name) => {
+                self.labels.insert(name.clone(), self.chunk.len());
+                Ok(())
+            }
+            Stmt::Try { body, catch_b } => self.compile_try(body, catch_b),
+            Stmt::Throw(e) => self.compile_throw(e.as_ref()),
+        }
+    }
+
+    fn compile_var_decl(&mut self, decl: &VarDecl) -> Result<()> {
+        for v in &decl.vars {
+            let span = Span::new("<var>", 1, 1);
+            let mut ty = v.ty.clone();
+            if let Some(len) = &v.array_len {
+                let n = match len {
+                    Expr::Int(n, _) => *n,
+                    _ => {
+                        return Err(Error::msg(format!(
+                            "array size for `{}` must be a constant",
+                            v.name
+                        )));
+                    }
+                };
+                let elem = match &ty {
+                    Ty::Array(e, _) => e.as_ref().clone(),
+                    other => other.clone(),
+                };
+                ty = Ty::Array(Box::new(elem), Some(n));
+            }
+
+            if self.scope_depth == 0 {
+                self.add_global(v.name.clone(), ty.clone());
+                if let Some(init) = &v.init {
+                    self.compile_expr(init, false)?;
+                    self.emit(Op::Truncate(TypeTag::from_ty(&ty)), span.clone());
+                    let i = self.chunk.add_const(Value::Str(v.name.clone().into()));
+                    self.emit(Op::SetGlobal(i), span.clone());
+                    self.emit(Op::Pop, span);
+                }
+            } else {
+                if self
+                    .locals
+                    .iter()
+                    .any(|l| l.name == v.name && l.depth == self.scope_depth)
+                {
+                    return Err(Error::msg(format!("duplicate local `{}`", v.name)));
+                }
+                let slot = self.add_local(v.name.clone(), ty.clone());
+                if let Some(init) = &v.init {
+                    self.compile_expr(init, false)?;
+                    self.emit(Op::Truncate(TypeTag::from_ty(&ty)), span.clone());
+                    self.emit(Op::SetLocal(slot), span.clone());
+                    self.emit(Op::Pop, span);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_if(&mut self, cond: &Expr, then_b: &Stmt, else_b: Option<&Stmt>) -> Result<()> {
+        self.compile_expr(cond, false)?;
+        let then_jump = self.chunk.len();
+        self.emit(Op::JumpIfFalse(0xFFFF), cond.span());
+        self.emit(Op::Pop, cond.span());
+        self.compile_stmt(then_b)?;
+        let else_jump = self.chunk.len();
+        self.emit(Op::Jump(0xFFFF), cond.span());
+        self.chunk.patch_jump(then_jump, self.chunk.len());
+        self.emit(Op::Pop, cond.span());
+        if let Some(e) = else_b {
+            self.compile_stmt(e)?;
+        }
+        self.chunk.patch_jump(else_jump, self.chunk.len());
+        Ok(())
+    }
+
+    fn compile_while(&mut self, cond: &Expr, body: &Stmt) -> Result<()> {
+        let start = self.chunk.len();
+        self.loops.push(LoopCtx {
+            break_jumps: Vec::new(),
+        });
+        self.compile_expr(cond, false)?;
+        let exit = self.chunk.len();
+        self.emit(Op::JumpIfFalse(0xFFFF), cond.span());
+        self.emit(Op::Pop, cond.span());
+        self.compile_stmt(body)?;
+        self.emit(Op::Jump(start as u16), cond.span());
+        self.chunk.patch_jump(exit, self.chunk.len());
+        self.emit(Op::Pop, cond.span());
+        self.patch_breaks();
+        Ok(())
+    }
+
+    fn compile_do_while(&mut self, body: &Stmt, cond: &Expr) -> Result<()> {
+        let start = self.chunk.len();
+        self.loops.push(LoopCtx {
+            break_jumps: Vec::new(),
+        });
+        self.compile_stmt(body)?;
+        self.compile_expr(cond, false)?;
+        let exit = self.chunk.len();
+        self.emit(Op::JumpIfFalse(0xFFFF), cond.span());
+        self.emit(Op::Pop, cond.span());
+        self.emit(Op::Jump(start as u16), cond.span());
+        self.chunk.patch_jump(exit, self.chunk.len());
+        self.emit(Op::Pop, cond.span());
+        self.patch_breaks();
+        Ok(())
+    }
+
+    fn compile_for(
+        &mut self,
+        init: Option<&Stmt>,
+        cond: Option<&Expr>,
+        incr: Option<&Expr>,
+        body: &Stmt,
+    ) -> Result<()> {
+        let span = Span::new("<for>", 1, 1);
+        self.begin_scope();
+        self.loops.push(LoopCtx {
+            break_jumps: Vec::new(),
+        });
+        if let Some(i) = init {
+            self.compile_stmt(i)?;
+        }
+        let start = self.chunk.len();
+        let mut exit = None;
+        if let Some(c) = cond {
+            self.compile_expr(c, false)?;
+            exit = Some(self.chunk.len());
+            self.emit(Op::JumpIfFalse(0xFFFF), c.span());
+            self.emit(Op::Pop, c.span());
+        }
+        self.compile_stmt(body)?;
+        if let Some(i) = incr {
+            self.compile_expr(i, false)?;
+            self.emit(Op::Pop, i.span());
+        }
+        self.emit(Op::Jump(start as u16), span.clone());
+        if let Some(e) = exit {
+            self.chunk.patch_jump(e, self.chunk.len());
+            self.emit(Op::Pop, span.clone());
+        }
+        self.patch_breaks();
+        self.end_scope(&span);
+        Ok(())
+    }
+
+    fn patch_breaks(&mut self) {
+        let ctx = self.loops.pop().unwrap();
+        let target = self.chunk.len();
+        for at in ctx.break_jumps {
+            self.chunk.patch_jump(at, target);
+        }
+    }
+
+    fn compile_try(&mut self, body: &Stmt, catch_b: &Stmt) -> Result<()> {
+        let span = Span::new("<try>", 1, 1);
+        let push_at = self.chunk.len();
+        self.emit(Op::TryPush(0xFFFF), span.clone());
+        self.compile_stmt(body)?;
+        self.emit(Op::TryPop, span.clone());
+        let skip_catch = self.chunk.len();
+        self.emit(Op::Jump(0xFFFF), span.clone());
+        let catch_ip = self.chunk.len();
+        self.chunk.patch_jump(push_at, catch_ip);
+        self.emit(Op::True, span.clone());
+        self.emit(Op::SetCatchExcept, span.clone());
+        self.emit(Op::Pop, span.clone());
+        self.compile_stmt(catch_b)?;
+        self.emit(Op::GetCatchExcept, span.clone());
+        let swallowed = self.chunk.len();
+        self.emit(Op::JumpIfTrue(0xFFFF), span.clone());
+        self.emit(Op::Pop, span.clone());
+        self.emit(Op::GetExcept, span.clone());
+        self.emit(Op::Throw, span.clone());
+        self.chunk.patch_jump(swallowed, self.chunk.len());
+        self.emit(Op::Pop, span.clone());
+        self.chunk.patch_jump(skip_catch, self.chunk.len());
+        Ok(())
+    }
+
+    fn compile_throw(&mut self, e: Option<&Expr>) -> Result<()> {
+        let span = Span::new("<throw>", 1, 1);
+        if let Some(e) = e {
+            self.compile_expr(e, false)?;
+            self.emit(Op::Throw, e.span());
+        } else {
+            self.emit_const(Value::I64(0), span.clone());
+            self.emit(Op::Throw, span);
+        }
+        Ok(())
+    }
+
+    fn compile_switch(&mut self, expr: &Expr, cases: &[SwitchArm], span: &Span) -> Result<()> {
+        self.loops.push(LoopCtx {
+            break_jumps: Vec::new(),
+        });
+        self.compile_expr(expr, false)?;
+        self.compile_switch_arms(cases, span, &mut 0)?;
+        self.patch_breaks();
+        self.emit(Op::Pop, span.clone()); // switch expr
+        Ok(())
+    }
+
+    fn compile_switch_arms(
+        &mut self,
+        cases: &[SwitchArm],
+        span: &Span,
+        next_case: &mut i64,
+    ) -> Result<()> {
+        #[derive(Clone)]
+        struct CaseRec {
+            lo: Option<i64>,
+            hi: Option<i64>,
+            is_default: bool,
+            body: Vec<Stmt>,
+            group: Option<usize>,
+        }
+        struct GroupRec {
+            prologue: Vec<Stmt>,
+            epilogue: Vec<Stmt>,
+            ids: Vec<usize>,
+        }
+
+        let mut recs: Vec<CaseRec> = Vec::new();
+        let mut groups: Vec<GroupRec> = Vec::new();
+
+        fn case_bounds(
+            from: &Option<Expr>,
+            to: &Option<Expr>,
+            next_case: &mut i64,
+        ) -> (Option<i64>, Option<i64>) {
+            let lo = match from {
+                None => {
+                    let v = *next_case;
+                    *next_case += 1;
+                    Some(v)
+                }
+                Some(Expr::Int(n, _)) => {
+                    *next_case = *n + 1;
+                    Some(*n)
+                }
+                Some(_) => None,
+            };
+            let hi = match to {
+                Some(Expr::Int(n, _)) => {
+                    *next_case = *n + 1;
+                    Some(*n)
+                }
+                Some(_) => None,
+                None => lo,
+            };
+            (lo, hi)
+        }
+
+        fn walk(
+            arms: &[SwitchArm],
+            next_case: &mut i64,
+            recs: &mut Vec<CaseRec>,
+            groups: &mut Vec<GroupRec>,
+            group: Option<usize>,
+        ) {
+            for arm in arms {
+                match arm {
+                    SwitchArm::Case { from, to, body } => {
+                        let (lo, hi) = case_bounds(from, to, next_case);
+                        recs.push(CaseRec {
+                            lo,
+                            hi,
+                            is_default: false,
+                            body: body.clone(),
+                            group,
+                        });
+                        if let Some(g) = group {
+                            groups[g].ids.push(recs.len() - 1);
+                        }
+                    }
+                    SwitchArm::Default { body } => {
+                        recs.push(CaseRec {
+                            lo: None,
+                            hi: None,
+                            is_default: true,
+                            body: body.clone(),
+                            group,
+                        });
+                        if let Some(g) = group {
+                            groups[g].ids.push(recs.len() - 1);
+                        }
+                    }
+                    SwitchArm::Start {
+                        prologue,
+                        arms,
+                        epilogue,
+                    } => {
+                        let g = groups.len();
+                        groups.push(GroupRec {
+                            prologue: prologue.clone(),
+                            epilogue: epilogue.clone(),
+                            ids: Vec::new(),
+                        });
+                        walk(arms, next_case, recs, groups, Some(g));
+                    }
+                }
+            }
+        }
+        walk(cases, next_case, &mut recs, &mut groups, None);
+
+        let mut test_jumps: Vec<(usize, usize)> = Vec::new();
+        let mut default_rec: Option<usize> = None;
+        for (i, rec) in recs.iter().enumerate() {
+            if rec.is_default {
+                default_rec = Some(i);
+                continue;
+            }
+            match (rec.lo, rec.hi) {
+                (Some(lo), Some(hi)) if lo == hi => {
+                    self.emit(Op::Dup, span.clone());
+                    self.emit_const(Value::I64(lo), span.clone());
+                    let at = self.chunk.len();
+                    self.emit(Op::JumpIfEq(0xFFFF), span.clone());
+                    test_jumps.push((at, i));
+                }
+                (Some(lo), Some(hi)) => {
+                    self.emit(Op::Dup, span.clone());
+                    self.emit_const(Value::I64(lo), span.clone());
+                    self.emit_const(Value::I64(hi), span.clone());
+                    let at = self.chunk.len();
+                    self.emit(Op::JumpIfRange(0xFFFF), span.clone());
+                    test_jumps.push((at, i));
+                }
+                _ => {
+                    return Err(Error::at(
+                        span.clone(),
+                        "switch cases must be integer constants",
+                    ));
+                }
+            }
+        }
+
+        let after_tests = self.chunk.len();
+        self.emit(Op::Jump(0xFFFF), span.clone());
+
+        let mut target_ips = vec![0usize; recs.len()];
+        let mut entry_to_body: Vec<(usize, usize)> = Vec::new();
+        for g in &groups {
+            for &id in &g.ids {
+                target_ips[id] = self.chunk.len();
+                for s in &g.prologue {
+                    self.compile_stmt(s)?;
+                }
+                let at = self.chunk.len();
+                self.emit(Op::Jump(0xFFFF), span.clone());
+                entry_to_body.push((at, id));
+            }
+        }
+
+        let mut body_ips = vec![0usize; recs.len()];
+        let mut compiled_group = vec![false; groups.len()];
+        let mut after_group_jumps = Vec::new();
+        for i in 0..recs.len() {
+            if let Some(g) = recs[i].group {
+                if compiled_group[g] {
+                    continue;
+                }
+                compiled_group[g] = true;
+                self.loops.push(LoopCtx {
+                    break_jumps: Vec::new(),
+                });
+                for &id in &groups[g].ids {
+                    body_ips[id] = self.chunk.len();
+                    for s in &recs[id].body {
+                        self.compile_stmt(s)?;
+                    }
+                }
+                self.patch_breaks();
+                for s in &groups[g].epilogue {
+                    self.compile_stmt(s)?;
+                }
+                let at = self.chunk.len();
+                self.emit(Op::Jump(0xFFFF), span.clone());
+                after_group_jumps.push(at);
+            } else {
+                body_ips[i] = self.chunk.len();
+                target_ips[i] = body_ips[i];
+                for s in &recs[i].body {
+                    self.compile_stmt(s)?;
+                }
+            }
+        }
+
+        let end_ip = self.chunk.len();
+        for at in after_group_jumps {
+            self.chunk.patch_jump(at, end_ip);
+        }
+        for (at, id) in entry_to_body {
+            self.chunk.patch_jump(at, body_ips[id]);
+        }
+        for (at, i) in test_jumps {
+            self.chunk.patch_jump(at, target_ips[i]);
+        }
+        if let Some(di) = default_rec {
+            self.chunk.patch_jump(after_tests, target_ips[di]);
+        } else {
+            self.chunk.patch_jump(after_tests, end_ip);
+        }
+        Ok(())
+    }
+
+    fn compile_expr(&mut self, expr: &Expr, as_callee: bool) -> Result<()> {
+        match expr {
+            Expr::Int(n, s) => {
+                self.emit_const(Value::I64(*n), s.clone());
+                Ok(())
+            }
+            Expr::Float(n, s) => {
+                self.emit_const(Value::F64(*n), s.clone());
+                Ok(())
+            }
+            Expr::Str(st, s) => {
+                self.emit_const(Value::Str(st.clone().into()), s.clone());
+                Ok(())
+            }
+            Expr::Char(n, s) => {
+                self.emit_const(Value::I64(*n), s.clone());
+                Ok(())
+            }
+            Expr::Bool(b, s) => {
+                self.emit(if *b { Op::True } else { Op::False }, s.clone());
+                Ok(())
+            }
+            Expr::Ident(name, s) => self.compile_ident(name, s, as_callee),
+            Expr::Unary { op, expr, span } => self.compile_unary(*op, expr, span),
+            Expr::Binary {
+                op,
+                left,
+                right,
+                span,
+            } => self.compile_binary(*op, left, right, span),
+            Expr::CmpChain {
+                operands,
+                ops,
+                span,
+            } => self.compile_cmp_chain(operands, ops, span),
+            Expr::Assign {
+                op,
+                target,
+                value,
+                span,
+            } => self.compile_assign(*op, target, value, span),
+            Expr::Call { callee, args, span } => self.compile_call(callee, args, span),
+            Expr::Index { base, index, span } => {
+                self.compile_index_addr(base, index, span)?;
+                self.emit(Op::Load, span.clone());
+                Ok(())
+            }
+            Expr::Field { base, name, span } => {
+                if let Some(reg) = fs_special(base, name) {
+                    self.emit(
+                        match reg {
+                            FsReg::Except => Op::GetExcept,
+                            FsReg::CatchExcept => Op::GetCatchExcept,
+                        },
+                        span.clone(),
+                    );
+                    return Ok(());
+                }
+                let ty = self.compile_field_addr(base, name, span)?;
+                let overlay_only =
+                    layout::overlay(name).is_some() && self.class_member_ty(base, name).is_none();
+                if overlay_only || ty.is_aggregate() {
+                    Ok(())
+                } else {
+                    self.emit(Op::Load, span.clone());
+                    Ok(())
+                }
+            }
+            Expr::SizeofType(ty, span) => {
+                self.emit_const(
+                    Value::I64(layout::ty_size(ty, &self.layouts) as i64),
+                    span.clone(),
+                );
+                Ok(())
+            }
+            Expr::SizeofExpr(e, span) => {
+                let ty = self.expr_ty(e);
+                self.emit_const(
+                    Value::I64(layout::ty_size(&ty, &self.layouts) as i64),
+                    span.clone(),
+                );
+                Ok(())
+            }
+            Expr::Offset {
+                class,
+                member,
+                span,
+            } => {
+                let Some(layout) = self.layouts.get(class) else {
+                    return Err(Error::at(span.clone(), format!("unknown class `{class}`")));
+                };
+                let Some(f) = layout::find_field(layout, member) else {
+                    return Err(Error::at(
+                        span.clone(),
+                        format!("no member `{member}` on `{class}`"),
+                    ));
+                };
+                self.emit_const(Value::I64(f.offset as i64), span.clone());
+                Ok(())
+            }
+            Expr::Cast { expr, span, .. } => self.compile_expr(expr, false).map(|_| {
+                let _ = span;
+            }),
+            Expr::LastClass(span) => {
+                let name = self.last_class.clone().unwrap_or_default();
+                self.emit_const(Value::Str(name.into()), span.clone());
+                Ok(())
+            }
+        }
+    }
+
+    fn compile_ident(&mut self, name: &str, span: &Span, as_callee: bool) -> Result<()> {
+        match name {
+            "TRUE" | "ON" | "true" => {
+                self.emit(Op::True, span.clone());
+                return Ok(());
+            }
+            "FALSE" | "OFF" | "false" => {
+                self.emit(Op::False, span.clone());
+                return Ok(());
+            }
+            "NULL" | "null" => {
+                self.emit(Op::Nil, span.clone());
+                return Ok(());
+            }
+            _ => {}
+        }
+        if let Some(slot) = self.resolve_local(name) {
+            self.emit(Op::GetLocal(slot), span.clone());
+            return Ok(());
+        }
+        match name {
+            "except_ch" => {
+                self.emit(Op::GetExcept, span.clone());
+                return Ok(());
+            }
+            "catch_except" => {
+                self.emit(Op::GetCatchExcept, span.clone());
+                return Ok(());
+            }
+            _ => {}
+        }
+        if !as_callee && (self.functions.contains_key(name) || self.natives.contains_key(name)) {
+            return self.compile_call_named(name, &[], span);
+        }
+        let i = self.chunk.add_const(Value::Str(name.to_string().into()));
+        self.emit(Op::GetGlobal(i), span.clone());
+        Ok(())
+    }
+
+    fn compile_unary(&mut self, op: UnOp, expr: &Expr, span: &Span) -> Result<()> {
+        match op {
+            UnOp::Neg => {
+                self.compile_expr(expr, false)?;
+                self.emit(Op::Neg, span.clone());
+            }
+            UnOp::Not => {
+                self.compile_expr(expr, false)?;
+                self.emit(Op::Not, span.clone());
+            }
+            UnOp::BitNot => {
+                self.compile_expr(expr, false)?;
+                self.emit(Op::BitNot, span.clone());
+            }
+            UnOp::Deref => {
+                self.compile_expr(expr, false)?;
+                self.emit(Op::Load, span.clone());
+            }
+            UnOp::Addr => {
+                if let Expr::Ident(name, _) = expr
+                    && (self.functions.contains_key(name) || self.natives.contains_key(name))
+                {
+                    let i = self.chunk.add_const(Value::Str(name.clone().into()));
+                    self.emit(Op::AddrFun(i), span.clone());
+                    return Ok(());
+                }
+                self.compile_lvalue(expr)?;
+            }
+            UnOp::PreInc | UnOp::PreDec => {
+                let delta: i64 = if op == UnOp::PreInc { 1 } else { -1 };
+                self.compile_delta_assign(expr, delta, false, span)?;
+            }
+            UnOp::PostInc | UnOp::PostDec => {
+                let delta: i64 = if op == UnOp::PostInc { 1 } else { -1 };
+                self.compile_delta_assign(expr, delta, true, span)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn compile_delta_assign(
+        &mut self,
+        target: &Expr,
+        delta: i64,
+        postfix: bool,
+        span: &Span,
+    ) -> Result<()> {
+        match target {
+            Expr::Ident(name, _) => {
+                if let Some(slot) = self.resolve_local(name) {
+                    self.emit(Op::GetLocal(slot), span.clone());
+                    if postfix {
+                        self.emit(Op::Dup, span.clone());
+                    }
+                    self.emit_const(Value::I64(delta), span.clone());
+                    self.emit(Op::Add, span.clone());
+                    if let Some(ty) = self.local_ty(slot) {
+                        self.emit(Op::Truncate(TypeTag::from_ty(ty)), span.clone());
+                    }
+                    self.emit(Op::SetLocal(slot), span.clone());
+                    if postfix {
+                        self.emit(Op::Pop, span.clone());
+                    }
+                    return Ok(());
+                }
+                let i = self.chunk.add_const(Value::Str(name.clone().into()));
+                self.emit(Op::GetGlobal(i), span.clone());
+                if postfix {
+                    self.emit(Op::Dup, span.clone());
+                }
+                self.emit_const(Value::I64(delta), span.clone());
+                self.emit(Op::Add, span.clone());
+                self.emit(Op::SetGlobal(i), span.clone());
+                if postfix {
+                    self.emit(Op::Pop, span.clone());
+                }
+                Ok(())
+            }
+            Expr::Index { .. }
+            | Expr::Field { .. }
+            | Expr::Unary {
+                op: UnOp::Deref, ..
+            } => {
+                self.compile_lvalue(target)?;
+                self.emit(Op::Dup, span.clone());
+                self.emit(Op::Load, span.clone());
+                if postfix {
+                    self.emit(Op::Swap, span.clone());
+                    self.emit(Op::Dup, span.clone());
+                    self.emit(Op::Load, span.clone());
+                    self.emit_const(Value::I64(delta), span.clone());
+                    self.emit(Op::Add, span.clone());
+                    self.emit(Op::Store, span.clone());
+                    self.emit(Op::Pop, span.clone());
+                } else {
+                    self.emit_const(Value::I64(delta), span.clone());
+                    self.emit(Op::Add, span.clone());
+                    self.emit(Op::Store, span.clone());
+                }
+                Ok(())
+            }
+            _ => Err(Error::at(span.clone(), "invalid increment target")),
+        }
+    }
+
+    fn compile_binary(&mut self, op: BinOp, left: &Expr, right: &Expr, span: &Span) -> Result<()> {
+        match op {
+            BinOp::And => {
+                self.compile_expr(left, false)?;
+                let jump = self.chunk.len();
+                self.emit(Op::JumpIfFalse(0xFFFF), span.clone());
+                self.emit(Op::Pop, span.clone());
+                self.compile_expr(right, false)?;
+                self.chunk.patch_jump(jump, self.chunk.len());
+                return Ok(());
+            }
+            BinOp::Or => {
+                self.compile_expr(left, false)?;
+                let jump = self.chunk.len();
+                self.emit(Op::JumpIfTrue(0xFFFF), span.clone());
+                self.emit(Op::Pop, span.clone());
+                self.compile_expr(right, false)?;
+                self.chunk.patch_jump(jump, self.chunk.len());
+                return Ok(());
+            }
+            BinOp::Xor => {
+                self.compile_expr(left, false)?;
+                self.compile_expr(right, false)?;
+                self.emit(Op::LogXor, span.clone());
+                return Ok(());
+            }
+            _ => {}
+        }
+        self.compile_expr(left, false)?;
+        self.compile_expr(right, false)?;
+        let cop = match op {
+            BinOp::Add => Op::Add,
+            BinOp::Sub => Op::Sub,
+            BinOp::Mul => Op::Mul,
+            BinOp::Div => Op::Div,
+            BinOp::Mod => Op::Mod,
+            BinOp::Pow => Op::Pow,
+            BinOp::Eq => Op::Eq,
+            BinOp::Ne => Op::Ne,
+            BinOp::Lt => Op::Lt,
+            BinOp::Le => Op::Le,
+            BinOp::Gt => Op::Gt,
+            BinOp::Ge => Op::Ge,
+            BinOp::BitAnd => Op::BitAnd,
+            BinOp::BitOr => Op::BitOr,
+            BinOp::BitXor => Op::BitXor,
+            BinOp::Shl => Op::Shl,
+            BinOp::Shr => Op::Shr,
+            BinOp::And | BinOp::Or | BinOp::Xor => unreachable!(),
+        };
+        self.emit(cop, span.clone());
+        Ok(())
+    }
+
+    fn compile_cmp_chain(&mut self, operands: &[Expr], ops: &[BinOp], span: &Span) -> Result<()> {
+        // a < b < c  =>  (a < b) && (b < c)  with re-eval of middle
+        let mut acc: Option<Expr> = None;
+        for (i, op) in ops.iter().enumerate() {
+            let cmp = Expr::Binary {
+                op: *op,
+                left: Box::new(operands[i].clone()),
+                right: Box::new(operands[i + 1].clone()),
+                span: span.clone(),
+            };
+            acc = Some(match acc {
+                None => cmp,
+                Some(left) => Expr::Binary {
+                    op: BinOp::And,
+                    left: Box::new(left),
+                    right: Box::new(cmp),
+                    span: span.clone(),
+                },
+            });
+        }
+        self.compile_expr(&acc.unwrap(), false)
+    }
+
+    fn compile_assign(
+        &mut self,
+        op: AssignOp,
+        target: &Expr,
+        value: &Expr,
+        span: &Span,
+    ) -> Result<()> {
+        let rhs = if op == AssignOp::Assign {
+            value.clone()
+        } else {
+            let bop = match op {
+                AssignOp::Add => BinOp::Add,
+                AssignOp::Sub => BinOp::Sub,
+                AssignOp::Mul => BinOp::Mul,
+                AssignOp::Div => BinOp::Div,
+                AssignOp::Mod => BinOp::Mod,
+                AssignOp::BitAnd => BinOp::BitAnd,
+                AssignOp::BitOr => BinOp::BitOr,
+                AssignOp::BitXor => BinOp::BitXor,
+                AssignOp::Shl => BinOp::Shl,
+                AssignOp::Shr => BinOp::Shr,
+                AssignOp::Assign => unreachable!(),
+            };
+            Expr::Binary {
+                op: bop,
+                left: Box::new(target.clone()),
+                right: Box::new(value.clone()),
+                span: span.clone(),
+            }
+        };
+
+        match target {
+            Expr::Ident(name, _) => {
+                self.compile_expr(&rhs, false)?;
+                if let Some(slot) = self.resolve_local(name) {
+                    if let Some(ty) = self.local_ty(slot).cloned() {
+                        self.emit(Op::Truncate(TypeTag::from_ty(&ty)), span.clone());
+                    }
+                    self.emit(Op::SetLocal(slot), span.clone());
+                } else if name == "except_ch" {
+                    self.emit(Op::SetExcept, span.clone());
+                } else if name == "catch_except" {
+                    self.emit(Op::SetCatchExcept, span.clone());
+                } else {
+                    if let Some(ty) = self.global_types.get(name).cloned() {
+                        self.emit(Op::Truncate(TypeTag::from_ty(&ty)), span.clone());
+                    }
+                    let i = self.chunk.add_const(Value::Str(name.clone().into()));
+                    self.emit(Op::SetGlobal(i), span.clone());
+                }
+                Ok(())
+            }
+            Expr::Field { base, name, .. } if fs_special(base, name).is_some() => {
+                self.compile_expr(&rhs, false)?;
+                match fs_special(base, name).unwrap() {
+                    FsReg::Except => self.emit(Op::SetExcept, span.clone()),
+                    FsReg::CatchExcept => self.emit(Op::SetCatchExcept, span.clone()),
+                }
+                Ok(())
+            }
+            Expr::Index { .. }
+            | Expr::Field { .. }
+            | Expr::Unary {
+                op: UnOp::Deref, ..
+            } => {
+                self.compile_lvalue(target)?;
+                self.compile_expr(&rhs, false)?;
+                self.emit(Op::Store, span.clone());
+                Ok(())
+            }
+            _ => Err(Error::at(span.clone(), "invalid assignment target")),
+        }
+    }
+
+    fn compile_call(&mut self, callee: &Expr, args: &[Option<Expr>], span: &Span) -> Result<()> {
+        if let Expr::Ident(name, _) = callee {
+            let through_ptr = self.resolve_local(name).is_some()
+                || (self.global_slots.contains_key(name) && !self.functions.contains_key(name));
+            if through_ptr {
+                self.compile_ident(name, span, true)?;
+                let mut n = 0u8;
+                for e in args.iter().flatten() {
+                    self.compile_expr(e, false)?;
+                    n += 1;
+                }
+                self.emit(Op::Call(n), span.clone());
+                return Ok(());
+            }
+            return self.compile_call_named(name, args, span);
+        }
+        self.compile_expr(callee, true)?;
+        let mut n = 0u8;
+        for e in args.iter().flatten() {
+            self.compile_expr(e, false)?;
+            n += 1;
+        }
+        self.emit(Op::Call(n), span.clone());
+        Ok(())
+    }
+
+    fn compile_call_named(&mut self, name: &str, args: &[Option<Expr>], span: &Span) -> Result<()> {
+        let info = self
+            .functions
+            .get(name)
+            .or_else(|| self.natives.get(name))
+            .cloned();
+
+        if self.functions.contains_key(name)
+            && !self.natives.contains_key(name)
+            && !self.defined_fns.contains(name)
+        {
+            return Err(Error::at(
+                span.clone(),
+                format!("function `{name}` declared but not defined"),
+            ));
+        }
+
+        if let Some(info) = info {
+            let mut passed: Vec<Option<&Expr>> = args.iter().map(|a| a.as_ref()).collect();
+            while passed.len() < info.arity as usize {
+                passed.push(None);
+            }
+            for i in 0..info.arity as usize {
+                if let Some(Some(e)) = passed.get(i) {
+                    self.compile_expr(e, false)?;
+                    self.last_class = Some(ty_lastclass_name(&self.expr_ty(e)));
+                } else if let Some(Some(d)) = info.defaults.get(i) {
+                    self.compile_expr(d, false)?;
+                    if !matches!(d, Expr::LastClass(_)) {
+                        self.last_class = Some(ty_lastclass_name(&self.expr_ty(d)));
+                    }
+                } else if passed.get(i).and_then(|x| *x).is_none()
+                    && info.defaults.get(i).and_then(|d| d.as_ref()).is_none()
+                {
+                    // missing required
+                    if i < args.len() && args[i].is_none() {
+                        return Err(Error::at(
+                            span.clone(),
+                            format!("missing argument {i} in call to {name}"),
+                        ));
+                    }
+                    if i >= args.len() {
+                        return Err(Error::at(
+                            span.clone(),
+                            format!("too few arguments in call to {name}"),
+                        ));
+                    }
+                    self.emit(Op::Nil, span.clone());
+                } else {
+                    self.emit(Op::Nil, span.clone());
+                }
+            }
+            let mut extra = 0u8;
+            if info.variadic {
+                for e in passed.iter().skip(info.arity as usize).flatten() {
+                    self.compile_expr(e, false)?;
+                    extra += 1;
+                }
+            } else if passed.len() > info.arity as usize {
+                // extra provided without variadic — still pass them if user wrote them
+                for e in passed.iter().skip(info.arity as usize).flatten() {
+                    self.compile_expr(e, false)?;
+                    extra += 1;
+                }
+            }
+            let argc = info.arity.saturating_add(extra);
+            let i = self.chunk.add_const(Value::Str(name.to_string().into()));
+            self.emit(Op::CallName { name: i, argc }, span.clone());
+            Ok(())
+        } else {
+            // unknown: compile args then CallName (runtime lookup)
+            let mut n = 0u8;
+            for e in args.iter().flatten() {
+                self.compile_expr(e, false)?;
+                n += 1;
+            }
+            let i = self.chunk.add_const(Value::Str(name.to_string().into()));
+            self.emit(Op::CallName { name: i, argc: n }, span.clone());
+            Ok(())
+        }
+    }
+
+    fn patch_gotos(&mut self) -> Result<()> {
+        for (name, at, span) in std::mem::take(&mut self.pending_gotos) {
+            let Some(&ip) = self.labels.get(&name) else {
+                return Err(Error::at(span, format!("unknown label `{name}`")));
+            };
+            self.chunk.patch_jump(at, ip);
+        }
+        Ok(())
+    }
+
+    fn compile_lvalue(&mut self, expr: &Expr) -> Result<Ty> {
+        let span = expr.span();
+        match expr {
+            Expr::Ident(name, _) => self.compile_addr_named(name, &span),
+            Expr::Unary {
+                op: UnOp::Deref,
+                expr,
+                ..
+            } => {
+                self.compile_expr(expr, false)?;
+                Ok(self.expr_ty(expr).pointee().cloned().unwrap_or(Ty::I64))
+            }
+            Expr::Index { base, index, span } => {
+                self.compile_index_addr(base, index, span)?;
+                Ok(self.expr_ty(expr))
+            }
+            Expr::Field { base, name, span } => self.compile_field_addr(base, name, span),
+            _ => Err(Error::at(span, "cannot take address of this expression")),
+        }
+    }
+
+    fn compile_addr_named(&mut self, name: &str, span: &Span) -> Result<Ty> {
+        if let Some(slot) = self.resolve_local(name) {
+            self.emit(Op::AddrLocal(slot), span.clone());
+            return Ok(self.local_ty(slot).cloned().unwrap_or(Ty::I64));
+        }
+        if self.global_slots.contains_key(name) {
+            let i = self.chunk.add_const(Value::Str(name.to_string().into()));
+            self.emit(Op::AddrGlobal(i), span.clone());
+            return Ok(self.global_types.get(name).cloned().unwrap_or(Ty::I64));
+        }
+        Err(Error::at(span.clone(), format!("undefined `{name}`")))
+    }
+
+    fn compile_index_addr(&mut self, base: &Expr, index: &Expr, span: &Span) -> Result<()> {
+        let bty = self.expr_ty(base);
+        match bty {
+            Ty::Array(_, Some(_)) | Ty::Class(_) => {
+                self.compile_lvalue(base)?;
+            }
+            _ => {
+                self.compile_expr(base, false)?;
+            }
+        }
+        self.compile_expr(index, false)?;
+        self.emit(Op::PtrIdx, span.clone());
+        Ok(())
+    }
+
+    fn compile_field_addr(&mut self, base: &Expr, name: &str, span: &Span) -> Result<Ty> {
+        let bty = self.expr_ty(base);
+        match &bty {
+            Ty::Ptr(inner) => {
+                self.compile_expr(base, false)?;
+                self.apply_field(inner, name, span)
+            }
+            _ => {
+                self.compile_lvalue(base)?;
+                self.apply_field(&bty, name, span)
+            }
+        }
+    }
+
+    fn apply_field(&mut self, base_ty: &Ty, name: &str, span: &Span) -> Result<Ty> {
+        let class = match base_ty {
+            Ty::Class(n) => Some(n.clone()),
+            Ty::Ptr(inner) => match inner.as_ref() {
+                Ty::Class(n) => Some(n.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(class) = class {
+            match self.layouts.get(&class) {
+                None => {
+                    return Err(Error::at(span.clone(), format!("unknown class `{class}`")));
+                }
+                Some(layout) => {
+                    if let Some(f) = layout::find_field(layout, name) {
+                        let fty = f.ty.clone();
+                        let off = f.offset as u16;
+                        let (width, signed, packed) = match &fty {
+                            Ty::Ptr(inner) | Ty::Array(inner, None) => (
+                                layout::ty_stride(&fty, &self.layouts).clamp(1, 255) as u8,
+                                layout::ty_signed(inner),
+                                true,
+                            ),
+                            Ty::Array(elem, Some(_)) => (
+                                layout::ty_size(elem, &self.layouts).clamp(1, 255) as u8,
+                                layout::ty_signed(elem),
+                                false,
+                            ),
+                            _ => (f.size.min(255) as u8, f.signed, false),
+                        };
+                        self.emit(Op::PtrOff(off), span.clone());
+                        self.emit(
+                            Op::SetWidth {
+                                width: width.max(1),
+                                signed,
+                                packed,
+                            },
+                            span.clone(),
+                        );
+                        return Ok(fty);
+                    }
+                }
+            }
+        }
+        if let Some(ov) = layout::overlay(name) {
+            self.emit(
+                Op::SetWidth {
+                    width: ov.width,
+                    signed: ov.signed,
+                    packed: false,
+                },
+                span.clone(),
+            );
+            return Ok(Ty::Ptr(Box::new(ov.ty())));
+        }
+        Err(Error::at(
+            span.clone(),
+            format!("no field `{name}` on {base_ty}"),
+        ))
+    }
+
+    fn expr_ty(&self, expr: &Expr) -> Ty {
+        match expr {
+            Expr::Int(_, _) | Expr::Char(_, _) => Ty::I64,
+            Expr::Float(_, _) => Ty::F64,
+            Expr::Bool(_, _) => Ty::Bool,
+            Expr::Str(_, _) => Ty::Ptr(Box::new(Ty::U8)),
+            Expr::Ident(name, _) => {
+                if let Some(slot) = self.resolve_local(name) {
+                    return self.local_ty(slot).cloned().unwrap_or(Ty::I64);
+                }
+                self.global_types.get(name).cloned().unwrap_or(Ty::I64)
+            }
+            Expr::Unary {
+                op: UnOp::Addr,
+                expr,
+                ..
+            } => Ty::Ptr(Box::new(self.expr_ty(expr))),
+            Expr::Unary {
+                op: UnOp::Deref,
+                expr,
+                ..
+            } => self.expr_ty(expr).pointee().cloned().unwrap_or(Ty::I64),
+            Expr::Index { base, .. } => self
+                .expr_ty(base)
+                .pointee()
+                .cloned()
+                .or_else(|| match self.expr_ty(base) {
+                    Ty::Ptr(t) => Some(*t),
+                    Ty::Array(t, _) => Some(*t),
+                    _ => None,
+                })
+                .unwrap_or(Ty::I64),
+            Expr::Field { base, name, .. } => {
+                let bty = match self.expr_ty(base) {
+                    Ty::Ptr(t) => *t,
+                    other => other,
+                };
+                if let Ty::Class(n) = &bty
+                    && let Some(l) = self.layouts.get(n)
+                    && let Some(f) = layout::find_field(l, name)
+                {
+                    return f.ty.clone();
+                }
+                if let Some(ov) = layout::overlay(name) {
+                    return Ty::Ptr(Box::new(ov.ty()));
+                }
+                Ty::I64
+            }
+            Expr::Assign { value, .. } => self.expr_ty(value),
+            Expr::Cast { ty, .. } => ty.clone(),
+            _ => Ty::I64,
+        }
+    }
+
+    fn class_member_ty(&self, base: &Expr, name: &str) -> Option<Ty> {
+        let bty = match self.expr_ty(base) {
+            Ty::Ptr(t) => *t,
+            other => other,
+        };
+        let Ty::Class(n) = bty else {
+            return None;
+        };
+        layout::find_field(self.layouts.get(&n)?, name).map(|f| f.ty.clone())
+    }
+}
+
+fn global_var_ty(v: &VarItem) -> Ty {
+    if let Some(Expr::Int(n, _)) = &v.array_len {
+        let elem = match &v.ty {
+            Ty::Array(e, _) => e.as_ref().clone(),
+            other => other.clone(),
+        };
+        Ty::Array(Box::new(elem), Some(*n))
+    } else {
+        v.ty.clone()
+    }
+}
+
+fn ty_lastclass_name(ty: &Ty) -> String {
+    match ty {
+        Ty::Class(n) => n.clone(),
+        Ty::Ptr(inner) | Ty::Array(inner, _) => ty_lastclass_name(inner),
+        other => other.to_string(),
+    }
+}
+
+enum FsReg {
+    Except,
+    CatchExcept,
+}
+
+fn fs_special(base: &Expr, name: &str) -> Option<FsReg> {
+    let Expr::Ident(b, _) = base else {
+        return None;
+    };
+    if b != "Fs" {
+        return None;
+    }
+    match name {
+        "except_ch" => Some(FsReg::Except),
+        "catch_except" => Some(FsReg::CatchExcept),
+        _ => None,
+    }
+}
+
+fn compile_function(
+    f: &FnDecl,
+    functions: &HashMap<String, FnInfo>,
+    natives: &HashMap<String, FnInfo>,
+    defined_fns: &HashSet<String>,
+    layouts: &HashMap<String, Layout>,
+    global_slots: &HashMap<String, SlotInfo>,
+    global_types: &HashMap<String, Ty>,
+) -> Result<Rc<Function>> {
+    let Some(body) = &f.body else {
+        return Err(Error::at(f.span.clone(), "function has no body"));
+    };
+    let mut c = Compiler::new_fn();
+    c.functions = functions.clone();
+    c.natives = natives.clone();
+    c.defined_fns = defined_fns.clone();
+    c.layouts = layouts.clone();
+    c.global_slots = global_slots.clone();
+    c.global_types = global_types.clone();
+    c.scope_depth = 1;
+    for p in &f.params {
+        c.add_local(p.name.clone(), p.ty.clone());
+    }
+    if f.variadic {
+        c.add_local("argc".into(), Ty::I64);
+        c.add_local("argv".into(), Ty::Ptr(Box::new(Ty::I64)));
+    }
+    for s in body {
+        c.compile_stmt(s)?;
+    }
+    c.chunk.emit(Op::Nil, f.span.clone());
+    c.chunk.emit(Op::Return, f.span.clone());
+    c.patch_gotos()?;
+    Ok(Rc::new(Function {
+        name: f.name.clone(),
+        arity: f.params.len() as u8,
+        variadic: f.variadic,
+        chunk: c.chunk,
+        frame_size: c.frame_size,
+        slots: c.slots,
+        local_names: c.local_names,
+    }))
+}
+
+pub fn native_sigs() -> Vec<(&'static str, u8, bool)> {
+    vec![
+        ("Print", 1, true),
+        ("PutChars", 1, false),
+        ("PutS", 1, false),
+        ("ToI64", 1, false),
+        ("ToF64", 1, false),
+        ("ToBool", 1, false),
+        ("MAlloc", 1, false),
+        ("CAlloc", 1, false),
+        ("Free", 1, false),
+        ("MSize", 1, false),
+        ("StrLen", 1, false),
+        ("StrCmp", 2, false),
+        ("StrCpy", 2, false),
+        ("StrNew", 1, false),
+        ("Abs", 1, false),
+        ("Sqrt", 1, false),
+        ("Sin", 1, false),
+        ("Cos", 1, false),
+        ("Tan", 1, false),
+        ("Floor", 1, false),
+        ("Ceil", 1, false),
+        ("Round", 1, false),
+        ("Rand", 0, false),
+        ("Seed", 1, false),
+        ("Sleep", 1, false),
+        ("Exit", 1, false),
+        ("MemSet", 3, false),
+        ("MemCpy", 3, false),
+        ("SysOpen", 2, false),
+        ("SysClose", 1, false),
+        ("SysRead", 3, false),
+        ("SysWrite", 3, false),
+        ("FileRead", 1, false),
+        ("FileWrite", 3, false),
+        ("FileExists", 1, false),
+        ("Now", 0, false),
+        ("GetEnv", 1, false),
+        ("StrPrint", 1, true),
+    ]
+}

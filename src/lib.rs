@@ -1,0 +1,690 @@
+mod ast;
+mod compiler;
+mod debug;
+mod dump;
+mod error;
+mod include;
+mod layout;
+mod lexer;
+mod memory;
+mod parser;
+mod repl;
+mod runtime;
+mod testrun;
+mod token;
+mod value;
+mod vm;
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+pub use compiler::Compiled;
+pub use error::{Error, Result};
+pub use repl::ReplSession;
+pub use value::{Function, Value};
+pub use vm::Vm;
+
+use compiler::Compiler;
+use lexer::Lexer;
+use parser::Parser;
+use token::{Token, TokenKind};
+
+pub fn parse_source(src: &str, file: &str) -> Result<ast::Program> {
+    let tokens = Lexer::new(src, file)
+        .tokenize()
+        .map_err(|e| e.with_source(src))?;
+    Parser::new(tokens).parse().map_err(|e| e.with_source(src))
+}
+
+pub fn load_program(path: &Path) -> Result<ast::Program> {
+    let mut seen = HashSet::new();
+    let mut tokens = load_tokens(path, &mut seen)?;
+    tokens.retain(|t| !matches!(t.kind, TokenKind::Eof));
+    let span = tokens
+        .last()
+        .map(|t| t.span.clone())
+        .unwrap_or_else(|| error::Span::new(path.to_string_lossy(), 1, 1));
+    tokens.push(Token::new(TokenKind::Eof, span));
+    Parser::new(tokens).parse()
+}
+
+fn load_tokens(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<Vec<Token>> {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    if !seen.insert(canon) {
+        return Ok(Vec::new());
+    }
+    let src = fs::read_to_string(path)?;
+    let file = path.to_string_lossy().to_string();
+    let tokens = Lexer::new(&src, &file)
+        .tokenize()
+        .map_err(|e| e.with_source(&src))?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        if matches!(tokens[i].kind, TokenKind::Include) {
+            let span = tokens[i].span.clone();
+            i += 1;
+            let inc = match tokens.get(i) {
+                Some(t) => match &t.kind {
+                    TokenKind::String(s) => {
+                        i += 1;
+                        s.clone()
+                    }
+                    _ => {
+                        return Err(Error::at(span, "#include expects a string path"));
+                    }
+                },
+                None => return Err(Error::at(span, "#include expects a string path")),
+            };
+            if matches!(tokens.get(i).map(|t| &t.kind), Some(TokenKind::Semicolon)) {
+                i += 1;
+            }
+            let Some(inc_path) = include::resolve_include(parent, &inc) else {
+                return Err(Error::at(span, format!("cannot #include \"{inc}\"")));
+            };
+            out.extend(load_tokens(&inc_path, seen)?);
+            continue;
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub fn compile_program(program: &ast::Program) -> Result<Compiled> {
+    Compiler::compile(program)
+}
+
+pub fn compile_source(src: &str, file: &str) -> Result<Compiled> {
+    let program = parse_source(src, file)?;
+    compile_program(&program).map_err(|e| e.with_source(src))
+}
+
+pub fn exec_source(src: &str, file: &str) -> Result<String> {
+    let compiled = compile_source(src, file)?;
+    let mut vm = Vm::new_capture();
+    vm.load_compiled(&compiled);
+    vm.run_function(Rc::clone(&compiled.script))?;
+    Ok(vm.captured)
+}
+
+pub fn exec_file(path: &Path) -> Result<String> {
+    let program = load_program(path)?;
+    let compiled = compile_program(&program)?;
+    let mut vm = Vm::new_capture();
+    vm.load_compiled(&compiled);
+    vm.run_function(Rc::clone(&compiled.script))?;
+    Ok(vm.captured)
+}
+
+pub fn run_file_stdout(path: &Path) -> Result<Value> {
+    let program = load_program(path)?;
+    let compiled = compile_program(&program)?;
+    let mut vm = Vm::new_stdout();
+    vm.load_compiled(&compiled);
+    vm.run_function(Rc::clone(&compiled.script))
+}
+
+pub fn dump_file(path: &Path) -> Result<String> {
+    let program = load_program(path)?;
+    let compiled = compile_program(&program)?;
+    Ok(dump::disassemble_all(&compiled))
+}
+
+pub fn dump_source(src: &str, file: &str) -> Result<String> {
+    let compiled = compile_source(src, file)?;
+    Ok(dump::disassemble_all(&compiled))
+}
+
+pub fn dump_ast_source(src: &str, file: &str) -> Result<String> {
+    let program = parse_source(src, file)?;
+    Ok(dump::dump_program(&program))
+}
+
+pub fn dump_ast_file(path: &Path) -> Result<String> {
+    let program = load_program(path)?;
+    Ok(dump::dump_program(&program))
+}
+
+pub fn run_repl() -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let mut stdout = std::io::stdout();
+    repl::run_repl(&mut lock, &mut stdout)
+}
+
+pub fn debug_file(path: &Path) -> Result<()> {
+    let stdin = std::io::stdin();
+    let mut lock = stdin.lock();
+    let mut stdout = std::io::stdout();
+    debug::debug_file(path, &mut lock, &mut stdout)
+}
+
+pub fn run_tests(dir: &Path) -> Result<u8> {
+    let mut stdout = std::io::stdout();
+    let report = testrun::run_tests(dir, &mut stdout)?;
+    if report.failed == 0 { Ok(0) } else { Ok(1) }
+}
+
+pub fn bench_file(path: &Path, iters: u32) -> Result<(std::time::Duration, std::time::Duration)> {
+    use std::time::Instant;
+    let t0 = Instant::now();
+    let program = load_program(path)?;
+    let compiled = compile_program(&program)?;
+    let compile_dt = t0.elapsed();
+    let n = iters.max(1);
+    let t1 = Instant::now();
+    for _ in 0..n {
+        let mut vm = Vm::new_capture();
+        vm.load_compiled(&compiled);
+        vm.run_function(Rc::clone(&compiled.script))?;
+    }
+    Ok((compile_dt, t1.elapsed()))
+}
+
+pub fn run_bench(files: &[String], iters: u32) -> Result<u8> {
+    let defaults = [
+        "examples/fib.HC",
+        "examples/fizzbuzz.HC",
+        "examples/bench.HC",
+    ];
+    let paths: Vec<PathBuf> = if files.is_empty() {
+        defaults
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.exists())
+            .collect()
+    } else {
+        files.iter().map(PathBuf::from).collect()
+    };
+    if paths.is_empty() {
+        return Err(Error::msg(
+            "holyp bench: no files (pass paths or run from the repo root)",
+        ));
+    }
+    let iters = iters.max(1);
+    println!(
+        "{:<28} {:>10} {:>12} {:>10}",
+        "file",
+        "compile",
+        format!("run x{iters}"),
+        "/iter"
+    );
+    for path in &paths {
+        let (compile_dt, run_dt) = bench_file(path, iters)?;
+        let per = run_dt / iters;
+        println!(
+            "{:<28} {:>10?} {:>12?} {:>10?}",
+            path.display(),
+            compile_dt,
+            run_dt,
+            per
+        );
+    }
+    println!("dispatch: Rust match on Copy Op (LLVM jump table); no JIT");
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(src: &str) -> String {
+        exec_source(src, "test.HC").unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    #[test]
+    fn hello() {
+        assert_eq!(run(r#""Hello, World!\n";"#), "Hello, World!\n");
+    }
+
+    #[test]
+    fn print_int() {
+        assert_eq!(run(r#"Print("%d\n", 40 + 2);"#), "42\n");
+    }
+
+    #[test]
+    fn fib() {
+        let src = r#"
+I64 Fib(I64 n) {
+  if (n <= 1) return n;
+  return Fib(n - 1) + Fib(n - 2);
+}
+Print("%d\n", Fib(10));
+"#;
+        assert_eq!(run(src), "55\n");
+    }
+
+    #[test]
+    fn chained_cmp() {
+        let src = r#"
+I64 age = 16;
+if (13 <= age < 20)
+  "teen\n";
+else
+  "no\n";
+"#;
+        assert_eq!(run(src), "teen\n");
+    }
+
+    #[test]
+    fn for_loop() {
+        let src = r#"
+I64 s = 0;
+I64 i;
+for (i = 1; i <= 10; i++)
+  s += i;
+Print("%d\n", s);
+"#;
+        assert_eq!(run(src), "55\n");
+    }
+
+    #[test]
+    fn power() {
+        assert_eq!(run(r#"Print("%d\n", 2`10);"#), "1024\n");
+    }
+
+    #[test]
+    fn default_args() {
+        let src = r#"
+I64 Add(I64 a = 1, I64 b) {
+  return a + b;
+}
+Print("%d\n", Add(, 4));
+"#;
+        assert_eq!(run(src), "5\n");
+    }
+
+    #[test]
+    fn switch_case() {
+        let src = r#"
+I64 i;
+for (i = 0; i < 3; i++)
+  switch (i) {
+    case: Print("%d ", i); break;
+    case: Print("%d ", i); break;
+    case: Print("%d", i); break;
+  }
+"\n";
+"#;
+        assert_eq!(run(src), "0 1 2\n");
+    }
+
+    #[test]
+    fn array() {
+        let src = r#"
+I64 a[3];
+a[0] = 7;
+a[1] = 8;
+a[2] = a[0] + a[1];
+Print("%d\n", a[2]);
+"#;
+        assert_eq!(run(src), "15\n");
+    }
+
+    #[test]
+    fn class_point() {
+        let src = r#"
+class Point {
+  I64 x;
+  I64 y;
+};
+
+Point p;
+p.x = 3;
+p.y = 4;
+Print("%d\n", p.x * p.x + p.y * p.y);
+"#;
+        assert_eq!(run(src), "25\n");
+    }
+
+    #[test]
+    fn implicit_call() {
+        let src = r#"
+U0 Hi() {
+  "hi\n";
+}
+Hi;
+"#;
+        assert_eq!(run(src), "hi\n");
+    }
+
+    #[test]
+    fn trunc_i8() {
+        let src = r#"
+I8 x;
+x = 0x12345678;
+Print("%X\n", x);
+"#;
+        assert_eq!(run(src), "78\n");
+    }
+
+    #[test]
+    fn case_range_and_goto() {
+        let src = r#"
+I64 n = 6;
+switch (n) {
+  case 4...7: "in-range\n"; goto done;
+  default: "out\n";
+}
+done:
+"#;
+        assert_eq!(run(src), "in-range\n");
+    }
+
+    #[test]
+    fn while_and_bool() {
+        let src = r#"
+I64 i = 0;
+while (i < 3) {
+  Print("%d", i);
+  i++;
+}
+"\n";
+"#;
+        assert_eq!(run(src), "012\n");
+    }
+
+    #[test]
+    fn pointers_and_deref() {
+        let src = r#"
+I64 x = 7;
+I64 *p = &x;
+*p = 9;
+Print("%d %d\n", x, *p);
+"#;
+        assert_eq!(run(src), "9 9\n");
+    }
+
+    #[test]
+    fn pointer_arith_array() {
+        let src = r#"
+I64 a[3];
+a[0] = 1;
+a[1] = 2;
+a[2] = 3;
+I64 *p = a;
+Print("%d\n", p[1]);
+p += 1;
+Print("%d\n", *p);
+"#;
+        assert_eq!(run(src), "2\n2\n");
+    }
+
+    #[test]
+    fn heap_memset_msize() {
+        let src = r#"
+U8 *s = MAlloc(16);
+MemSet(s, 'A', 3);
+s[3] = 0;
+Print("%s\n", s);
+Print("%d\n", MSize(s));
+Free(s);
+"#;
+        assert_eq!(run(src), "AAA\n16\n");
+    }
+
+    #[test]
+    fn union_overlay() {
+        let src = r#"
+union Pack {
+  I64 i;
+  U8 u8[8];
+};
+Pack p;
+p.i = 0x12345678;
+Print("%X\n", p.u8[0]);
+"#;
+        assert_eq!(run(src), "78\n");
+    }
+
+    #[test]
+    fn subint_access() {
+        let src = r#"
+I64 i = 0x123456780000DEF0;
+i.u16[1] = 0x9ABC;
+Print("%X\n", i.u16[1]);
+"#;
+        assert_eq!(run(src), "9ABC\n");
+    }
+
+    #[test]
+    fn sizeof_offset() {
+        let src = r#"
+class Point {
+  I64 x;
+  I64 y;
+};
+Print("%d %d\n", sizeof(Point), offset(Point.y));
+"#;
+        assert_eq!(run(src), "16 8\n");
+    }
+
+    #[test]
+    fn try_catch_throw() {
+        let src = r#"
+try {
+  throw 7;
+  "no\n";
+} catch {
+  Print("%d\n", except_ch);
+}
+"#;
+        assert_eq!(run(src), "7\n");
+    }
+
+    #[test]
+    fn nested_try_rethrow() {
+        let src = r#"
+try {
+  try {
+    throw 1;
+  } catch {
+    catch_except = FALSE;
+  }
+} catch {
+  "outer\n";
+}
+"#;
+        assert_eq!(run(src), "outer\n");
+    }
+
+    #[test]
+    fn subswitch_break_runs_epilogue() {
+        let src = r#"
+I64 i;
+for (i = 0; i < 2; i++)
+  switch (i) {
+  start:
+    "go ";
+    case 0: "zero "; break;
+    case 1: "one ";
+  end:
+    "end\n";
+  }
+"#;
+        assert_eq!(run(src), "go zero end\ngo one end\n");
+    }
+
+    #[test]
+    fn postfix_index() {
+        let src = r#"
+I64 a[2];
+a[0] = 5;
+Print("%d %d\n", a[0]++, a[0]);
+"#;
+        assert_eq!(run(src), "5 6\n");
+    }
+
+    #[test]
+    fn function_pointer() {
+        let src = r#"
+I64 Add(I64 a, I64 b) {
+  return a + b;
+}
+I64 fp = &Add;
+Print("%d\n", fp(20, 22));
+"#;
+        assert_eq!(run(src), "42\n");
+    }
+
+    #[test]
+    fn lastclass_default() {
+        let src = r#"
+class Point {
+  I64 x;
+};
+U0 Show(Point *p, U8 *name = lastclass) {
+  Print("%s\n", name);
+}
+Point q;
+Show(&q);
+"#;
+        assert_eq!(run(src), "Point\n");
+    }
+
+    #[test]
+    fn forward_decl_binds() {
+        let src = r#"
+I64 Inc(I64 n);
+I64 Inc(I64 n) {
+  return n + 1;
+}
+Print("%d\n", Inc(41));
+"#;
+        assert_eq!(run(src), "42\n");
+    }
+
+    #[test]
+    fn nested_function_error() {
+        let err = exec_source("U0 F() { U0 G() { } }", "test.HC")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nested function `G`"), "{err}");
+    }
+
+    #[test]
+    fn exe_error_consumes_block() {
+        let err = exec_source("#exe { Print(\"no\"); }\n", "test.HC")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("#exe {} is a TempleOS compile-time hook"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn error_shows_snippet() {
+        let err = match compile_source("I64 x = ;\n", "snip.HC") {
+            Ok(_) => panic!("expected compile error"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("I64 x = ;"), "{err}");
+        assert!(err.contains("^"), "{err}");
+    }
+
+    #[test]
+    fn ast_dump_contains_fn() {
+        let dump = dump_ast_source("I64 Add(I64 a, I64 b) { return a + b; }\n", "t.HC").unwrap();
+        assert!(dump.contains("fn Add"), "{dump}");
+        assert!(dump.contains("return"), "{dump}");
+    }
+
+    #[test]
+    fn bytecode_has_stack_depth() {
+        let dump = dump_source("Print(\"%d\\n\", 1+2);\n", "t.HC").unwrap();
+        assert!(dump.contains("depth"), "{dump}");
+        assert!(dump.contains("Add"), "{dump}");
+    }
+
+    #[test]
+    fn repl_ans_and_function() {
+        let mut r = ReplSession::new_capture();
+        let e = r.eval("I64 Add(I64 a, I64 b) { return a + b; }").unwrap();
+        assert!(e.ans.is_empty());
+        let e = r.eval("Add(20, 22)").unwrap();
+        assert_eq!(e.ans, "42");
+        let e = r.eval("ans + 1").unwrap();
+        assert_eq!(e.ans, "43");
+    }
+
+    #[test]
+    fn hc_test_runner() {
+        let mut buf = Vec::new();
+        let report = testrun::run_tests(std::path::Path::new("tests/fixtures"), &mut buf)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.failed, 0, "{}", String::from_utf8_lossy(&buf));
+        assert!(report.passed >= 2);
+    }
+
+    #[test]
+    fn debug_steps_instructions() {
+        let spans = debug::debug_source_scripted(
+            "I64 x = 1 + 2;\n",
+            "t.HC",
+            &[
+                debug::DebugAction::Step,
+                debug::DebugAction::Continue,
+                debug::DebugAction::Quit,
+            ],
+        )
+        .unwrap();
+        assert!(!spans.is_empty());
+        assert_eq!(spans[0].file, "t.HC");
+    }
+
+    #[test]
+    fn prelude_list_hash_strprint() {
+        let out =
+            exec_file(std::path::Path::new("examples/stdlib.HC")).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out, "que 2\ntwo=2 miss=-1\nicmp 0\nhi 7\n");
+    }
+
+    #[test]
+    fn host_file_now_env() {
+        let p = std::env::temp_dir().join("holyp_host_test.txt");
+        let path = p.to_string_lossy().replace('\\', "/");
+        let src = format!(
+            r#"
+FileWrite("{path}", "xy", 2);
+U8 *s = FileRead("{path}");
+Print("%d %s\n", FileExists("{path}"), s);
+Print("%d\n", Now() > 0);
+U8 *home = GetEnv("PATH");
+Print("%d\n", StrLen(home) > 0);
+"#
+        );
+        let out = run(&src);
+        assert!(out.starts_with("1 xy\n1\n1\n"), "{out}");
+    }
+
+    #[test]
+    fn bench_hello_runs() {
+        bench_file(std::path::Path::new("tests/fixtures/hello.HC"), 1)
+            .unwrap_or_else(|e| panic!("{e}"));
+    }
+
+    #[test]
+    fn compat_suite() {
+        let mut buf = Vec::new();
+        let report = testrun::run_tests(std::path::Path::new("compat"), &mut buf)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(report.failed, 0, "{}", String::from_utf8_lossy(&buf));
+        assert!(report.passed >= 5);
+    }
+
+    #[test]
+    fn ptr_eq_is_by_address() {
+        let src = r#"
+I64 x = 1;
+I64 *p = &x;
+U8 *q = &x;
+Print("%d\n", p == q);
+"#;
+        assert_eq!(run(src), "1\n");
+    }
+}

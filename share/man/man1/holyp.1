@@ -1,0 +1,92 @@
+.\" Man page for holyp
+.TH HOLYP 1 "September 2026" "holyp 1.0.0" "User Commands"
+.SH NAME
+holyp \- HolyC bytecode virtual machine
+.SH SYNOPSIS
+.B holyp
+[\fIfile.HC\fR]
+.br
+.B holyp
+.B \-e
+.I code
+.br
+.B holyp
+.B \-\-bytecode
+.I file.HC
+.br
+.B holyp
+.B \-\-ast
+.I file.HC
+.br
+.B holyp
+.B \-\-debug
+.I file.HC
+.br
+.B holyp
+.B test
+.I dir
+.br
+.B holyp
+.B bench
+[\fIfile.HC\fR ...]
+.SH DESCRIPTION
+HolyP compiles a HolyC source file to stack bytecode and runs it on a
+virtual machine. There is no required Main; top-level statements execute
+in order. With no arguments, an interactive REPL is started.
+.P
+This is a language VM, not a TempleOS emulator.
+.SH OPTIONS
+.TP
+.BR \-e ", " \-\-eval " " \fIcode\fR
+Compile and run a snippet.
+.TP
+.BR \-b ", " \-\-bytecode
+Print annotated bytecode instead of running.
+.TP
+.B \-\-ast
+Print the parsed AST.
+.TP
+.BR \-d ", " \-\-debug
+Step through bytecode. Commands: n, c, b [file:]line, p name, bt, l, q.
+.TP
+.B test \fIdir\fR
+Run every \fI.HC\fR file under \fIdir\fR. A first-line comment
+.B // expect:
+or
+.B // error:
+sets the expected stdout or error substring. A sibling
+.I file.HC.out
+is compared as a golden file.
+.TP
+.B bench [\fIfile.HC\fR ...]
+Time compile plus repeated runs. With no files, uses
+.I examples/fib.HC
+,
+.I examples/fizzbuzz.HC
+, and
+.I examples/bench.HC
+if present. The interpreter dispatches with a Rust match on a Copy opcode (LLVM jump table); there is no JIT.
+.TP
+.BR \-i ", " \-\-repl
+Start the REPL even if other arguments are present.
+.TP
+.BR \-h ", " \-\-help
+Show help.
+.TP
+.BR \-V ", " \-\-version
+Show version.
+.SH REPL
+The last expression value is stored in
+.B ans
+and printed. Functions and globals persist for the session.
+.SH FILES
+.I share/completions/
+shell completion scripts.
+.I share/logo.png
+application logo.
+.SH SEE ALSO
+https://github.com/Padrosum/holyp
+.SH AUTHOR
+Alihan, with HolyC as specified by Terry A. Davis.
+.SH LICENSE
+GNU GPL version 3 or later.

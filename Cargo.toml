@@ -1,0 +1,23 @@
+[package]
+name = "holyp"
+version = "1.0.0"
+edition = "2024"
+description = "HolyC bytecode VM for GNU/Linux"
+license = "GPL-3.0-or-later"
+rust-version = "1.85"
+repository = "https://github.com/Padrosum/holyp"
+keywords = ["holyc", "templeos", "vm", "interpreter"]
+categories = ["compilers", "command-line-utilities"]
+
+[[bin]]
+name = "holyp"
+path = "src/main.rs"
+
+[lib]
+name = "holyp"
+path = "src/lib.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
