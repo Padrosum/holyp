@@ -48,6 +48,8 @@ Or run without installing:
 cargo run --release -- examples/hello.HC
 ```
 
+A bilingual HolyC tutorial (what the language is, types, Print sugar, functions, control flow, pointers, classes, `try`/`catch`, CLI) is in [`USAGE.md`](USAGE.md).
+
 ## Usage
 
 ```text
@@ -105,14 +107,20 @@ if (13 <= 16 < 20)
   "teen-ager range works\n";
 ```
 
-More programs live in [`examples/`](examples/): Fibonacci, FizzBuzz, `#include`, language features, heap/pointer demos, `try` / `&Fn`, and the prelude demo.
+More programs live in [`examples/`](examples/). Tutorial: [`USAGE.md`](USAGE.md).
 
 ```bash
+holyp examples/hello.HC
 holyp examples/fib.HC
 holyp examples/fizzbuzz.HC
-holyp examples/features.HC
+holyp examples/types.HC
+holyp examples/control.HC
+holyp examples/switch.HC
+holyp examples/defaults.HC
+holyp examples/math.HC
+holyp examples/class.HC
+holyp examples/try.HC
 holyp examples/memory.HC
-holyp examples/lang.HC
 holyp examples/stdlib.HC
 ```
 
@@ -302,6 +310,8 @@ Kurmadan çalıştırmak:
 cargo run --release -- examples/hello.HC
 ```
 
+HolyC eğitimi (ne nedir, türler, Print şekeri, fonksiyonlar, kontrol akışı, işaretçiler, sınıflar, `try`/`catch`, komut satırı) İngilizce ve Türkçe [`USAGE.md`](USAGE.md) içindedir.
+
 ### Kullanım
 
 ```text
@@ -319,7 +329,7 @@ holyp -V | --version
 
 `#include "other.HC"` önce dahil eden dosyanın yanından, sonra `HOLYP_PATH`, `$XDG_DATA_HOME/holyp`, `~/.local/share/holyp` ve gelen `prelude/` dizininden aranır. Tekrarlanan include’lar atlanır.
 
-Hatalar kaynak satırını ve sütundaki imleci basar. `holyp test` ilk satırdaki `// expect:` veya `// error:` yorumunu beklenen çıktı veya hata alt dizgesi sayar. 1.x çubuğu [`compat/`](compat/) içindedir; bkz. [`COMPAT.md`](COMPAT.md).
+Hatalar kaynak satırını ve sütundaki imleci basar. `holyp test` ilk satırdaki `// expect:` veya `// error:` yorumunu beklenen çıktı veya hata alt dizgesi sayar. 1.x çubuğu [`compat/`](compat/) içindedir; bkz. [`COMPAT.md`](COMPAT.md). Eğitim: [`USAGE.md`](USAGE.md). Örnekler: [`examples/`](examples/) (`hello`, `fib`, `types`, `control`, `switch`, `defaults`, `math`, `class`, `try`, `memory`, `stdlib`, …).
 
 ### Dil alt kümesi
 
