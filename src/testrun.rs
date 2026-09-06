@@ -1,5 +1,4 @@
 use crate::error::{Error, Result};
-use crate::exec_file;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -71,8 +70,7 @@ fn collect_hc(dir: &Path) -> Vec<PathBuf> {
 
 fn run_one(path: &Path) -> Result<()> {
     let src = fs::read_to_string(path)?;
-    let expect_err = first_directive(&src, "error:");
-    let expect_out = first_directive(&src, "expect:");
+    let meta = leading_meta(&src);
     let out_path = path.with_extension("HC.out");
     let golden = if out_path.exists() {
         Some(fs::read_to_string(out_path)?)
@@ -80,14 +78,15 @@ fn run_one(path: &Path) -> Result<()> {
         None
     };
 
-    match exec_file(path) {
+    let stdin = meta.stdin.as_deref().map(str::as_bytes);
+    match crate::exec_file_opts(path, &meta.args, stdin) {
         Ok(got) => {
-            if let Some(msg) = expect_err {
+            if let Some(msg) = meta.expect_err {
                 return Err(Error::msg(format!(
                     "expected error containing `{msg}`, ran ok"
                 )));
             }
-            if let Some(exp) = expect_out
+            if let Some(exp) = meta.expect_out
                 && got.trim_end() != exp.trim_end()
             {
                 return Err(Error::msg(format!(
@@ -106,7 +105,7 @@ fn run_one(path: &Path) -> Result<()> {
         }
         Err(e) => {
             let text = e.to_string();
-            if let Some(msg) = expect_err {
+            if let Some(msg) = meta.expect_err {
                 if text.contains(&msg) {
                     return Ok(());
                 }
@@ -119,19 +118,39 @@ fn run_one(path: &Path) -> Result<()> {
     }
 }
 
-fn first_directive(src: &str, key: &str) -> Option<String> {
+struct Meta {
+    expect_out: Option<String>,
+    expect_err: Option<String>,
+    args: Vec<String>,
+    stdin: Option<String>,
+}
+
+fn leading_meta(src: &str) -> Meta {
+    let mut meta = Meta {
+        expect_out: None,
+        expect_err: None,
+        args: Vec::new(),
+        stdin: None,
+    };
     for line in src.lines() {
         let t = line.trim();
         if t.is_empty() {
             continue;
         }
-        if let Some(rest) = t.strip_prefix("//") {
-            let rest = rest.trim();
-            if let Some(v) = rest.strip_prefix(key) {
-                return Some(v.trim().to_string());
-            }
+        let Some(rest) = t.strip_prefix("//") else {
+            break;
+        };
+        let rest = rest.trim();
+        if let Some(v) = rest.strip_prefix("expect:") {
+            meta.expect_out = Some(v.trim().to_string());
+        } else if let Some(v) = rest.strip_prefix("error:") {
+            meta.expect_err = Some(v.trim().to_string());
+        } else if let Some(v) = rest.strip_prefix("args:") {
+            meta.args = v.split_whitespace().map(str::to_string).collect();
+        } else if let Some(v) = rest.strip_prefix("stdin:") {
+            let raw = v.strip_prefix(' ').unwrap_or(v);
+            meta.stdin = Some(raw.replace("\\n", "\n"));
         }
-        break;
     }
-    None
+    meta
 }

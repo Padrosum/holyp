@@ -23,7 +23,7 @@ This is **not** a TempleOS emulator and **not** a QEMU wrapper. It is a language
 
 ## Status
 
-**v1.0** — HolyC subset, tooling, prelude, and a documented compatibility bar. Source of the README subset is stable across 1.x; bytecode is not frozen.
+**v1.6** — HolyC subset, nested functions, `#exe {}`, Unix argv/stdio, directories, prelude, and first-party [`tools/`](tools/). Source of the README subset is stable across 1.x; bytecode is not frozen.
 
 | | |
 |---|---|
@@ -42,6 +42,20 @@ cd holyp
 cargo install --path .
 ```
 
+`cargo install` puts the binary in `~/.cargo/bin`. Distro `cargo` (no rustup) often does **not** add that directory to `PATH`. Either:
+
+```bash
+export PATH="$HOME/.cargo/bin:$PATH"
+```
+
+or install into a directory you already use:
+
+```bash
+cargo install --path . --root ~/.local
+```
+
+Arch: a [`PKGBUILD`](PKGBUILD) is in the repo (`makepkg -si` from a snapshot). crates.io: `cargo install holyp` once the crate is published.
+
 Or run without installing:
 
 ```bash
@@ -54,7 +68,8 @@ A bilingual HolyC tutorial (what the language is, types, Print sugar, functions,
 
 ```text
 holyp                      # REPL (last value is `ans`)
-holyp <file.HC>            # compile and run
+holyp <file.HC> [args...]  # compile and run (script argc/argv)
+holyp <file.HC> -- a b     # same; `--` ends flags
 holyp -e '<code>'          # eval a snippet
 holyp --bytecode file.HC   # dump bytecode (stack-effect comments)
 holyp --ast file.HC        # dump the AST
@@ -77,7 +92,7 @@ error: unexpected token Semicolon
   |        ^
 ```
 
-`holyp test` treats a first-line `// expect:` or `// error:` comment as the expected stdout or error substring. A sibling `file.HC.out` is used as a golden file. The 1.x bar lives in [`compat/`](compat/); see [`COMPAT.md`](COMPAT.md).
+`holyp test` treats leading `// expect:` / `// error:` / `// args:` / `// stdin:` comments as the expected stdout, error substring, script arguments, and stdin (`\n` in `stdin:` becomes a newline). A sibling `file.HC.out` is used as a golden file. The 1.x bar lives in [`compat/`](compat/); see [`COMPAT.md`](COMPAT.md). First-party tools: [`tools/`](tools/).
 
 `holyp bench` compiles once, then runs the script repeatedly with captured stdout. Dispatch is a Rust `match` on a `Copy` `Op` (LLVM jump table), not a Cranelift JIT.
 
@@ -132,6 +147,7 @@ HolyC as specified by TempleOS. The pieces below are implemented.
 - Values extended to 64-bit on use; stores truncate (`I8 x = 0x12345678` → `0x78`)
 - Top-level execution (no required `Main`)
 - Functions, default arguments (`Add(, 4)`), variadic `...` with `argc` / `argv`
+- Nested functions that read and write enclosing locals
 - Calls without parentheses when all args are defaulted (`Greet;`)
 - Function pointers: `&Fn` stored in an `I64` and called as `fp(args)`
 - Forward declarations that bind to a later body; `public` / `extern` are accepted and ignored
@@ -151,13 +167,15 @@ HolyC as specified by TempleOS. The pieces below are implemented.
 - `sizeof(Type)` using class/union layout; `offset(Class.member)`
 - `lastclass` as a default argument (class/type name of the previous argument)
 - `#include "..."` with a search path (`HOLYP_PATH`, XDG/`~/.local/share/holyp`, `prelude/`)
+- `#exe { }` compile-time HolyC; `StreamPrint` injects source into the compilee
+- Script `argc` / `argv` from `holyp file.HC -- args` (not the same as variadic function `argc`/`argv`)
 - Comments (`//`, `/* */`), hex / binary / float literals, packed char literals (`'AB'`)
 
 ### Builtins
 
-`Print`, `PutChars`, `PutS`, `ToI64`, `ToF64`, `ToBool`, `MAlloc`, `CAlloc`, `Free`, `MSize`, `StrLen`, `StrCmp`, `StrCpy`, `StrNew`, `Abs`, `Sqrt`, `Sin`, `Cos`, `Tan`, `Floor`, `Ceil`, `Round`, `Rand`, `Seed`, `Sleep`, `Exit`
+`Print`, `PutChars`, `PutS`, `ToI64`, `ToF64`, `ToBool`, `MAlloc`, `CAlloc`, `Free`, `MSize`, `StrLen`, `StrCmp`, `StrCpy`, `StrNew`, `Abs`, `Sqrt`, `Sin`, `Cos`, `Tan`, `Floor`, `Ceil`, `Round`, `Rand`, `Seed`, `Sleep`, `Exit`, `GetChar`, `GetS`
 
-Host ABI (stable, small): `SysOpen` / `SysClose` / `SysRead` / `SysWrite`, `FileRead` / `FileWrite` / `FileExists`, `Now`, `GetEnv`, `StrPrint`.
+Host ABI (stable, small): `SysOpen` / `SysClose` / `SysRead` / `SysWrite` (fds 0/1/2 are stdin/stdout/stderr), `FileRead` / `FileWrite` / `FileExists`, `Now`, `GetEnv`, `StrPrint`, `StreamPrint` (only in `#exe`), `Dir` / `IsDir` / `MkDir`.
 
 `TRUE` / `FALSE` / `NULL` / `ON` / `OFF` are predefined.
 
@@ -167,14 +185,13 @@ Shipped as HolyC under [`prelude/`](prelude/). `#include "Prelude.HC"` pulls in:
 
 | File | API |
 |---|---|
-| `String.HC` | `StrICmp`, `StrNCmp` |
+| `String.HC` | `StrICmp`, `StrNCmp`, `Str2I64`, `StrScanI64` |
 | `List.HC` | `CQue`, `QueInit` / `QueIns` / `QueRem` / `QueCnt` |
 | `Hash.HC` | `HashTable`, `HashInit` / `HashAdd` / `HashFind` / `HashStr` |
+| `Files.HC` | `DirLineCnt` (natives: `Dir`, `IsDir`, `MkDir`) |
 
 ### Not yet
 
-- Nested functions (clear error naming the function)
-- `#exe {}` (the block is consumed; compile error explaining it is a TempleOS compile-time hook)
 - Inline assembly, `lock {}`
 - DolDoc, graphics, sound, or any TempleOS task/window API
 - `#define` (HolyC itself does not have it)
@@ -230,7 +247,7 @@ Address-of, pointer arithmetic, byte heap (`MAlloc` / `MemCpy` / `MemSet`), inte
 
 ### v0.3 — Language completeness
 
-`try` / `catch` / `throw`, sub-switch `start:`/`end:`, postfix `++`/`--` on indexes and fields, function pointers (`&Fn`), `lastclass`, forward declarations, precise errors for nested functions and `#exe {}`.
+`try` / `catch` / `throw`, sub-switch `start:`/`end:`, postfix `++`/`--` on indexes and fields, function pointers (`&Fn`), `lastclass`, forward declarations. Nested functions and `#exe {}` were still errors (shipped in 1.2–1.3).
 
 ### v0.4 — Tooling
 
@@ -248,18 +265,15 @@ HolyC prelude (`String` / `CQue` / `HashTable`); host ABI for files, time, env, 
 
 Documented suite in [`compat/`](compat/) (numeric, control flow, classes, heap, try); source compatibility for 1.x ([`COMPAT.md`](COMPAT.md)); CI on Linux x86_64 and AArch64, plus optional macOS and Windows hosts.
 
+### v1.6 — Language VM as a Unix tool
+
+Nested functions; `#exe {}` + `StreamPrint`; script `argc`/`argv` and stdin; `Dir` / `IsDir` / `MkDir`; [`tools/`](tools/); expanded `compat/`; [`PKGBUILD`](PKGBUILD).
+
 ## Roadmap
 
 The goal is a **faithful HolyC language VM on Linux**, not a reimplementation of TempleOS.
 
-### Later (not scheduled)
-
-These are interesting but they are a different project.
-
-- Software framebuffer + a subset of `Gr*` (TempleOS-like window, not required for the language)
-- DolDoc renderer
-- Inline x86_64 assembler
-- AOT `holyp build` → ELF
+**1.1–1.6 are shipped** (see [`ROADMAP.md`](ROADMAP.md)). Graphics, DolDoc, inline asm, and AOT ELF are a different project — not 1.x.
 
 ## Related work
 
@@ -285,7 +299,7 @@ Bu bir TempleOS öykünücüsü veya QEMU sarmalayıcısı **değildir**. Dil VM
 
 ### Durum
 
-**v1.0** — HolyC alt kümesi, araçlar, prelude ve belgelenmiş uyumluluk çubuğu. README’deki alt kümenin kaynağı 1.x boyunca kararlıdır; bayt kodu dondurulmaz.
+**v1.6** — HolyC alt kümesi, iç içe fonksiyonlar, `#exe {}`, Unix argv/stdio, dizinler, prelude ve [`tools/`](tools/). README’deki alt kümenin kaynağı 1.x boyunca kararlıdır; bayt kodu dondurulmaz.
 
 | | |
 |---|---|
@@ -304,6 +318,8 @@ cd holyp
 cargo install --path .
 ```
 
+`cargo install` ikiliyi `~/.cargo/bin` altına koyar. Dağıtım `cargo` (rustup yok) bunu `PATH`’e eklemeyebilir: `export PATH="$HOME/.cargo/bin:$PATH"` veya `cargo install --path . --root ~/.local`. Arch: [`PKGBUILD`](PKGBUILD).
+
 Kurmadan çalıştırmak:
 
 ```bash
@@ -316,7 +332,8 @@ HolyC eğitimi (ne nedir, türler, Print şekeri, fonksiyonlar, kontrol akışı
 
 ```text
 holyp                      # REPL (son değer `ans`)
-holyp <file.HC>            # derle ve çalıştır
+holyp <file.HC> [args...]  # derle ve çalıştır (script argc/argv)
+holyp <file.HC> -- a b     # aynı; `--` bayrakları bitirir
 holyp -e '<kod>'           # bir parçayı değerlendir
 holyp --bytecode file.HC   # bayt kodu dökümü
 holyp --ast file.HC        # AST dökümü
@@ -329,7 +346,7 @@ holyp -V | --version
 
 `#include "other.HC"` önce dahil eden dosyanın yanından, sonra `HOLYP_PATH`, `$XDG_DATA_HOME/holyp`, `~/.local/share/holyp` ve gelen `prelude/` dizininden aranır. Tekrarlanan include’lar atlanır.
 
-Hatalar kaynak satırını ve sütundaki imleci basar. `holyp test` ilk satırdaki `// expect:` veya `// error:` yorumunu beklenen çıktı veya hata alt dizgesi sayar. 1.x çubuğu [`compat/`](compat/) içindedir; bkz. [`COMPAT.md`](COMPAT.md). Eğitim: [`USAGE.md`](USAGE.md). Örnekler: [`examples/`](examples/) (`hello`, `fib`, `types`, `control`, `switch`, `defaults`, `math`, `class`, `try`, `memory`, `stdlib`, …).
+Hatalar kaynak satırını ve sütundaki imleci basar. `holyp test` baştaki `// expect:` / `// error:` / `// args:` / `// stdin:` yorumlarını kullanır. 1.x çubuğu [`compat/`](compat/) içindedir; bkz. [`COMPAT.md`](COMPAT.md). Eğitim: [`USAGE.md`](USAGE.md). Araçlar: [`tools/`](tools/).
 
 ### Dil alt kümesi
 
@@ -341,11 +358,11 @@ TempleOS HolyC belirtiminin uygulanan parçaları İngilizce bölümdeki listede
 - `#include` arama yolu ve host ABI (`FileRead`, `Now`, …)
 - Prelude: `StrICmp`, `CQue`, `HashTable`
 
-Henüz yok: iç içe fonksiyonlar, `#exe {}`, satır içi asm, DolDoc, grafik, `#define`. HolyC’de `continue` yoktur; `goto` kullanın.
+Henüz yok: satır içi asm, DolDoc, grafik, `#define`. HolyC’de `continue` yoktur; `goto` kullanın. İç içe fonksiyonlar ve `#exe {}` 1.6’da var.
 
 ### Yol haritası
 
-Amaç Linux’ta **sadık bir HolyC dil VM’i**; TempleOS’un yeniden yazımı değil. Grafik, DolDoc, satır içi x86_64 assembler ve AOT ELF ayrı bir proje olarak duruyor.
+Amaç Linux’ta **sadık bir HolyC dil VM’i**; TempleOS’un yeniden yazımı değil. **1.1–1.6 teslim edildi** ([`ROADMAP.md`](ROADMAP.md)). Grafik, DolDoc, satır içi asm ve AOT ELF ayrı proje.
 
 ### Lisans
 

@@ -1,6 +1,6 @@
 use holyp::{
     Error, compile_source, debug_file, dump_ast_file, dump_ast_source, dump_file, dump_source,
-    run_bench, run_file_stdout, run_repl, run_tests,
+    run_bench, run_repl, run_tests,
 };
 use std::env;
 use std::path::Path;
@@ -12,7 +12,8 @@ fn usage() -> String {
 
 Usage:
   holyp                      interactive REPL (ans is the last value)
-  holyp <file.HC>            compile and run
+  holyp <file.HC> [args ...]
+  holyp <file.HC> -- <args ...>  script argc/argv after --
   holyp -e '<code>'          eval a snippet
   holyp --bytecode <file>    dump bytecode (stack-effect comments)
   holyp --ast <file>         dump the AST
@@ -55,9 +56,21 @@ fn real_main() -> Result<u8, Error> {
     let mut debug = false;
     let mut test_dir: Option<String> = None;
     let mut file: Option<String> = None;
+    let mut script_args: Vec<String> = Vec::new();
+    let mut end_opts = false;
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let s = args[i].as_str();
+        if end_opts {
+            if file.is_none() {
+                file = Some(s.to_string());
+            } else {
+                script_args.push(s.to_string());
+            }
+            i += 1;
+            continue;
+        }
+        match s {
             "-h" | "--help" => {
                 print!("{}", usage());
                 return Ok(0);
@@ -93,14 +106,16 @@ fn real_main() -> Result<u8, Error> {
                 run_repl()?;
                 return Ok(0);
             }
+            "--" => end_opts = true,
             s if s.starts_with('-') => {
                 return Err(Error::msg(format!("unknown option {s}")));
             }
             s => {
-                if file.is_some() {
-                    return Err(Error::msg("too many files"));
+                if file.is_none() {
+                    file = Some(s.to_string());
+                } else {
+                    script_args.push(s.to_string());
                 }
-                file = Some(s.to_string());
             }
         }
         i += 1;
@@ -122,6 +137,10 @@ fn real_main() -> Result<u8, Error> {
         let compiled = compile_source(&code, "<eval>")?;
         let mut vm = holyp::Vm::new_stdout();
         vm.load_compiled(&compiled);
+        if !compiled.exe_stdout.is_empty() {
+            print!("{}", compiled.exe_stdout);
+        }
+        vm.set_script_args(&script_args)?;
         vm.run_function(Rc::clone(&compiled.script))?;
         return Ok(0);
     }
@@ -146,6 +165,6 @@ fn real_main() -> Result<u8, Error> {
         debug_file(path)?;
         return Ok(0);
     }
-    run_file_stdout(path)?;
+    holyp::run_file_stdout_opts(path, &script_args)?;
     Ok(0)
 }

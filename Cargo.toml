@@ -1,11 +1,12 @@
 [package]
 name = "holyp"
-version = "1.0.0"
+version = "1.6.0"
 edition = "2024"
 description = "HolyC bytecode VM for GNU/Linux"
 license = "GPL-3.0-or-later"
 rust-version = "1.85"
 repository = "https://github.com/Padrosum/holyp"
+readme = "README.md"
 keywords = ["holyc", "templeos", "vm", "interpreter"]
 categories = ["compilers", "command-line-utilities"]
 

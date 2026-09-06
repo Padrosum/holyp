@@ -4,7 +4,7 @@ HolyP is a **HolyC language VM** for GNU/Linux. It compiles a `.HC` file to stac
 
 This file is a tutorial for the HolyC subset HolyP implements. The English half comes first; [Türkçe](#türkçe) follows.
 
-Related: [`README.md`](README.md) (project overview), [`COMPAT.md`](COMPAT.md) (1.x compatibility bar), [`examples/`](examples/).
+Related: [`README.md`](README.md) (project overview), [`COMPAT.md`](COMPAT.md) (1.x compatibility bar), [`ROADMAP.md`](ROADMAP.md), [`examples/`](examples/).
 
 ```bash
 holyp examples/hello.HC
@@ -28,7 +28,7 @@ HolyC is not C. Notable differences that matter here:
 - Comparisons may chain: `13 <= age < 20`.
 - `switch` has range cases (`case 2...4:`) and optional `start:` / `end:` blocks.
 
-HolyP implements a documented subset of that language (v1.0). Graphics, DolDoc, the TempleOS kernel, and inline assembly are out of scope.
+HolyP implements a documented subset of that language (v1.6). Graphics, DolDoc, the TempleOS kernel, and inline assembly are out of scope.
 
 ## What is HolyP?
 
@@ -102,7 +102,7 @@ Greet("Alihan");
 - Variadic: `I64 Sum(...)` with `argc` / `argv`.
 - `public` and `extern` are accepted and ignored.
 - Forward declarations bind to a later body.
-- Nested functions are a compile error. HolyC-on-TempleOS allows them; HolyP does not (yet).
+- Nested functions may read and write enclosing locals (see [`examples/nested.HC`](examples/nested.HC)).
 - Function pointers: `I64 fp = &Add; fp(2, 40);`
 
 See [`examples/defaults.HC`](examples/defaults.HC) and [`examples/features.HC`](examples/features.HC).
@@ -221,13 +221,57 @@ Search order: directory of the including file, then `HOLYP_PATH`, `$XDG_DATA_HOM
 
 `#include "Prelude.HC"` pulls in case-insensitive / bounded string compare, intrusive queues (`CQue`), and a small hash table. `start` is a **keyword** (sub-switch); do not use it as a field name — the prelude uses `beg`.
 
-Host ABI (files, time, environment): `FileRead` / `FileWrite` / `FileExists`, `Now`, `GetEnv`, `StrPrint`, plus `SysOpen` / `SysClose` / `SysRead` / `SysWrite`.
+Host ABI (files, time, environment, dirs): `FileRead` / `FileWrite` / `FileExists`, `Now`, `GetEnv`, `StrPrint`, `Dir` / `IsDir` / `MkDir`, plus `SysOpen` / `SysClose` / `SysRead` / `SysWrite` (fds 0/1/2 are stdin/stdout/stderr). `GetChar` / `GetS` read stdin. REPL `#include` is supported.
 
-See [`examples/include.HC`](examples/include.HC), [`examples/stdlib.HC`](examples/stdlib.HC), [`examples/files.HC`](examples/files.HC).
+See [`examples/include.HC`](examples/include.HC), [`examples/stdlib.HC`](examples/stdlib.HC), [`examples/files.HC`](examples/files.HC), [`examples/host.HC`](examples/host.HC).
+
+## Nested functions
+
+```holyc
+I64 Add1(I64 x)
+{
+  I64 Inc()
+  {
+    return x + 1;
+  }
+  return Inc;
+}
+```
+
+The nested function sees enclosing locals. Call it only while the outer frame is still on the stack.
+
+## `#exe {}`
+
+Compile-time HolyC on the same VM. `Print` during `#exe` is part of the program’s output. `StreamPrint` injects source that is then compiled:
+
+```holyc
+#exe {
+  Print("compile-time\n");
+  StreamPrint("Print(\"run-time\\n\");\n");
+}
+```
+
+`StreamPrint` outside `#exe` is an error.
+
+## Unix tools
+
+Script arguments are **not** variadic `argc`/`argv` inside a function. They are top-level globals:
+
+```bash
+holyp tools/wc.HC -- README.md
+```
+
+```holyc
+Print("%d %s\n", argc, argv[0]);
+```
+
+`argc` is the count of those args; `argv[0]` is the first user argument (not the program name). `GetS` / `GetChar` read stdin. `Exit(n)` is the process status.
+
+First-party tools in [`tools/`](tools/): `wc.HC`, `uniq.HC`, `env.HC`, `cat.HC`. Structure: `#include` prelude if needed, read `argc`/`argv` or stdin, `FileRead`/`Print`, `Exit` only if you mean to kill the process.
 
 ## Builtins (short list)
 
-`Print`, `PutChars`, `PutS`, `ToI64`, `ToF64`, `ToBool`, `MAlloc`, `CAlloc`, `Free`, `MSize`, `StrLen`, `StrCmp`, `StrCpy`, `StrNew`, `Abs`, `Sqrt`, `Sin`, `Cos`, `Tan`, `Floor`, `Ceil`, `Round`, `Rand`, `Seed`, `Sleep`, `Exit`.
+`Print`, `PutChars`, `PutS`, `ToI64`, `ToF64`, `ToBool`, `MAlloc`, `CAlloc`, `Free`, `MSize`, `StrLen`, `StrCmp`, `StrCpy`, `StrNew`, `Abs`, `Sqrt`, `Sin`, `Cos`, `Tan`, `Floor`, `Ceil`, `Round`, `Rand`, `Seed`, `Sleep`, `Exit`, `GetChar`, `GetS`.
 
 Trigonometry is in **radians**. `Rand` with no arguments is an implicit call (zero required args). `Seed(1);` makes a run reproducible.
 
@@ -235,12 +279,13 @@ Trigonometry is in **radians**. `Rand` with no arguments is an implicit call (ze
 
 ```text
 holyp                      # REPL — last value is `ans`
-holyp <file.HC>            # compile and run
+holyp <file.HC> [args...]  # compile and run (script argc/argv)
+holyp <file.HC> -- a b     # `--` ends flags
 holyp -e '<code>'          # eval a snippet
 holyp --bytecode file.HC   # dump bytecode
 holyp --ast file.HC        # dump the AST
 holyp --debug file.HC      # step debugger (n/c/b/p/bt/l/q)
-holyp test <dir>           # run *.HC files (`// expect:` or sibling `.HC.out`)
+holyp test <dir>           # run *.HC files (`// expect:` / `// args:` / `// stdin:`)
 holyp bench [file.HC ...]  # time compile+run
 holyp -h | --help
 holyp -V | --version
@@ -250,8 +295,6 @@ If `cargo install --path .` succeeded but `holyp` is “not found”, add `~/.ca
 
 ## Not implemented
 
-- Nested functions (clear error)
-- `#exe {}` (TempleOS compile-time hook; error)
 - Inline assembly, `lock {}`
 - DolDoc, graphics, sound, TempleOS task/window APIs
 - `#define` (HolyC itself does not have it)
@@ -284,6 +327,9 @@ If `cargo install --path .` succeeded but `holyp` is “not found”, add `~/.ca
 | [`lang.HC`](examples/lang.HC) | Sub-switch, `&Fn`, postfix `++` |
 | [`include.HC`](examples/include.HC) | `#include` another `.HC` |
 | [`stdlib.HC`](examples/stdlib.HC) | Prelude: queue, hash, `StrPrint` |
+| [`nested.HC`](examples/nested.HC) | Nested functions |
+| [`exe.HC`](examples/exe.HC) | `#exe` + `StreamPrint` |
+| [`host.HC`](examples/host.HC) | `Str2I64`, `IsDir`, `Dir` |
 | [`bench.HC`](examples/bench.HC) | Tight integer loop for `holyp bench` |
 
 `lib_add.HC` is only a helper for `include.HC`; it has no top-level prints.
@@ -296,7 +342,7 @@ If `cargo install --path .` succeeded but `holyp` is “not found”, add `~/.ca
 
 HolyP, GNU/Linux için bir **HolyC dil sanal makinesidir**. Bir `.HC` dosyasını yığın bayt koduna derleyip hemen çalıştırır. TempleOS öykünücüsü veya QEMU sarmalayıcısı değildir.
 
-Bu dosya, HolyP’nin uyguladığı HolyC alt kümesi için bir eğitimdir. Proje özeti: [`README.md`](README.md). Uyumluluk: [`COMPAT.md`](COMPAT.md). Örnekler: [`examples/`](examples/).
+Bu dosya, HolyP’nin uyguladığı HolyC alt kümesi için bir eğitimdir. Proje özeti: [`README.md`](README.md). Uyumluluk: [`COMPAT.md`](COMPAT.md). Yol haritası: [`ROADMAP.md`](ROADMAP.md). Örnekler: [`examples/`](examples/).
 
 ```bash
 holyp examples/hello.HC
@@ -390,7 +436,7 @@ Greet("Alihan");
 - Değişken argüman: `I64 Sum(...)` ve `argc` / `argv`.
 - `public` ve `extern` kabul edilir, yok sayılır.
 - İleri bildirimler sonraki gövdeye bağlanır.
-- İç içe fonksiyonlar derleme hatasıdır.
+- İç içe fonksiyonlar dış değişkenleri okuyup yazar ([`examples/nested.HC`](examples/nested.HC)).
 - Fonksiyon işaretçisi: `I64 fp = &Add; fp(2, 40);`
 
 Örnekler: [`examples/defaults.HC`](examples/defaults.HC), [`examples/features.HC`](examples/features.HC).
@@ -506,13 +552,27 @@ Arama sırası: dahil eden dosyanın dizini, sonra `HOLYP_PATH`, `$XDG_DATA_HOME
 
 `#include "Prelude.HC"` büyük/küçük harf duyarsız ve sınırlı dize karşılaştırma, gömülü kuyruk (`CQue`) ve küçük bir hash tablosu getirir. `start` bir **anahtar sözcüktür** (alt-switch); alan adı olarak kullanmayın — prelude `beg` kullanır.
 
-Konak ABI: `FileRead` / `FileWrite` / `FileExists`, `Now`, `GetEnv`, `StrPrint`, `SysOpen` / `SysClose` / `SysRead` / `SysWrite`.
+Konak ABI: `FileRead` / `FileWrite` / `FileExists`, `Now`, `GetEnv`, `StrPrint`, `Dir` / `IsDir` / `MkDir`, `SysOpen` / `SysClose` / `SysRead` / `SysWrite` (0/1/2 stdin/stdout/stderr). `GetChar` / `GetS` stdin okur. REPL `#include` çalışır.
 
-Örnekler: [`examples/include.HC`](examples/include.HC), [`examples/stdlib.HC`](examples/stdlib.HC), [`examples/files.HC`](examples/files.HC).
+Örnekler: [`examples/include.HC`](examples/include.HC), [`examples/stdlib.HC`](examples/stdlib.HC), [`examples/files.HC`](examples/files.HC), [`examples/host.HC`](examples/host.HC).
+
+## İç içe fonksiyonlar
+
+Dış fonksiyonun yerellerine erişir. Dış çerçeve yığındayken çağırın. Örnek: [`examples/nested.HC`](examples/nested.HC).
+
+## `#exe {}`
+
+Aynı VM’de derleme zamanı HolyC. `#exe` içindeki `Print` çıktıya gider. `StreamPrint` kaynak enjekte eder. `#exe` dışında `StreamPrint` hatadır. Örnek: [`examples/exe.HC`](examples/exe.HC).
+
+## Unix araçları
+
+Script argümanları fonksiyon içi `argc`/`argv` **değildir**; üst düzey globallerdir: `holyp tools/wc.HC -- README.md`. `argc` kullanıcı argüman sayısı; `argv[0]` ilk argüman (program adı değil).
+
+[`tools/`](tools/): `wc.HC`, `uniq.HC`, `env.HC`, `cat.HC`.
 
 ## Yerleşikler (kısa liste)
 
-`Print`, `PutChars`, `PutS`, `ToI64`, `ToF64`, `ToBool`, `MAlloc`, `CAlloc`, `Free`, `MSize`, `StrLen`, `StrCmp`, `StrCpy`, `StrNew`, `Abs`, `Sqrt`, `Sin`, `Cos`, `Tan`, `Floor`, `Ceil`, `Round`, `Rand`, `Seed`, `Sleep`, `Exit`.
+`Print`, `PutChars`, `PutS`, `ToI64`, `ToF64`, `ToBool`, `MAlloc`, `CAlloc`, `Free`, `MSize`, `StrLen`, `StrCmp`, `StrCpy`, `StrNew`, `Abs`, `Sqrt`, `Sin`, `Cos`, `Tan`, `Floor`, `Ceil`, `Round`, `Rand`, `Seed`, `Sleep`, `Exit`, `GetChar`, `GetS`.
 
 Trigonometri **radyan** cinsindendir. Argümansız `Rand` örtük çağrıdır. `Seed(1);` koşuyu tekrarlanabilir kılar.
 
@@ -520,7 +580,8 @@ Trigonometri **radyan** cinsindendir. Argümansız `Rand` örtük çağrıdır. 
 
 ```text
 holyp                      # REPL — son değer `ans`
-holyp <file.HC>            # derle ve çalıştır
+holyp <file.HC> [args...]  # derle ve çalıştır (script argc/argv)
+holyp <file.HC> -- a b
 holyp -e '<kod>'           # bir parçayı değerlendir
 holyp --bytecode file.HC   # bayt kodu dökümü
 holyp --ast file.HC        # AST dökümü
@@ -535,8 +596,6 @@ holyp -V | --version
 
 ## Henüz yok
 
-- İç içe fonksiyonlar (açık hata)
-- `#exe {}` (TempleOS derleme zamanı kancası; hata)
 - Satır içi assembly, `lock {}`
 - DolDoc, grafik, ses, TempleOS görev/pencere API’leri
 - `#define` (HolyC’de zaten yoktur)

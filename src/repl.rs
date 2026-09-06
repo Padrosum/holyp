@@ -60,8 +60,27 @@ impl ReplSession {
                     new_sticky.push(Item::Stmt(Stmt::Var(sticky_decl)));
                     to_run.push(Item::Stmt(Stmt::Var(run_decl)));
                 }
-                Item::Include { .. } => {
-                    return Err(Error::msg("#include is not supported in the REPL"));
+                Item::Include { path, span } => {
+                    let Some(p) = crate::include::resolve_include(std::path::Path::new("."), &path)
+                    else {
+                        return Err(Error::at(span, format!("cannot #include \"{path}\"")));
+                    };
+                    let inc = crate::load_program(&p)?;
+                    for it in inc.items {
+                        match it {
+                            Item::Function(_) | Item::Class(_) => new_sticky.push(it),
+                            Item::Stmt(Stmt::Var(decl)) => {
+                                let run_decl = decl.clone();
+                                let mut sticky_decl = decl;
+                                for v in &mut sticky_decl.vars {
+                                    v.init = None;
+                                }
+                                new_sticky.push(Item::Stmt(Stmt::Var(sticky_decl)));
+                                to_run.push(Item::Stmt(Stmt::Var(run_decl)));
+                            }
+                            other => to_run.push(other),
+                        }
+                    }
                 }
                 other => to_run.push(other),
             }
@@ -79,7 +98,11 @@ impl ReplSession {
         items.extend(to_run);
         let compiled = compile_program(&Program { items }).map_err(|e| e.with_source(src))?;
         self.vm.reload_compiled(&compiled, true);
+        let _ = self.vm.set_script_args(&[]);
         self.vm.captured.clear();
+        if !compiled.exe_stdout.is_empty() {
+            self.vm.write_str(&compiled.exe_stdout);
+        }
         let result = self
             .vm
             .run_function(Rc::clone(&compiled.script))

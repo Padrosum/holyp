@@ -116,6 +116,7 @@ pub enum Item {
     Include { path: String, span: Span },
     Function(FnDecl),
     Class(ClassDecl),
+    Exe { items: Vec<Item>, span: Span },
     Stmt(Stmt),
 }
 
@@ -195,6 +196,7 @@ pub enum Stmt {
         catch_b: Box<Stmt>,
     },
     Throw(Option<Expr>),
+    Function(FnDecl),
     Empty,
 }
 

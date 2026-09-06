@@ -130,12 +130,13 @@ impl Parser {
                         "#exe expects a `{ ... }` block (TempleOS compile-time hook)",
                     ));
                 }
-                self.skip_balanced_brace()?;
+                let mut items = Vec::new();
+                while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+                    items.push(self.parse_item()?);
+                }
+                self.eat(TokenKind::RBrace)?;
                 self.match_k(TokenKind::Semicolon);
-                Err(Error::at(
-                    span,
-                    "#exe {} is a TempleOS compile-time hook; HolyP does not run it. Move the statements out of #exe or drop the wrapper.",
-                ))
+                Ok(Item::Exe { items, span })
             }
             TokenKind::Class | TokenKind::Union => Ok(Item::Class(self.parse_class()?)),
             TokenKind::Public | TokenKind::Extern => {
@@ -413,13 +414,14 @@ impl Parser {
                         ));
                     }
                     let body = self.parse_block_body()?;
-                    let _ = (params, variadic, body);
-                    Err(Error::at(
-                        name_span,
-                        format!(
-                            "nested function `{name}` is not supported; define it at file scope"
-                        ),
-                    ))
+                    Ok(Stmt::Function(FnDecl {
+                        name,
+                        ret: ty,
+                        params,
+                        variadic,
+                        body: Some(body),
+                        span: name_span,
+                    }))
                 } else {
                     self.finish_var_decl(ty, name)
                 }
@@ -589,29 +591,6 @@ impl Parser {
             incr,
             body,
         })
-    }
-
-    fn skip_balanced_brace(&mut self) -> Result<()> {
-        let mut depth = 1i32;
-        while depth > 0 {
-            if self.is_eof() {
-                return Err(Error::at(self.span(), "unclosed `{` in #exe"));
-            }
-            match self.peek() {
-                TokenKind::LBrace => {
-                    self.bump();
-                    depth += 1;
-                }
-                TokenKind::RBrace => {
-                    self.bump();
-                    depth -= 1;
-                }
-                _ => {
-                    self.bump();
-                }
-            }
-        }
-        Ok(())
     }
 
     fn parse_try(&mut self) -> Result<Stmt> {

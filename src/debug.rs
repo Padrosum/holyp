@@ -22,6 +22,7 @@ pub fn debug_file(path: &Path, input: &mut impl BufRead, out: &mut impl Write) -
     let compiled = compile_program(&program)?;
     let mut vm = Vm::new_stdout();
     vm.load_compiled(&compiled);
+    let _ = vm.set_script_args(&[]);
     debug_run(
         &mut vm,
         Rc::clone(&compiled.script),

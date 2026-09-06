@@ -95,7 +95,44 @@ fn load_tokens(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<Vec<Token>> {
 }
 
 pub fn compile_program(program: &ast::Program) -> Result<Compiled> {
-    Compiler::compile(program)
+    let (expanded, exe_stdout) = expand_exe(program)?;
+    let mut compiled = Compiler::compile(&expanded)?;
+    compiled.exe_stdout = exe_stdout;
+    Ok(compiled)
+}
+
+fn expand_exe(program: &ast::Program) -> Result<(ast::Program, String)> {
+    let mut items = Vec::new();
+    let mut exe_out = String::new();
+    for item in &program.items {
+        match item {
+            ast::Item::Exe {
+                items: inner,
+                span: _,
+            } => {
+                let inner_prog = ast::Program {
+                    items: inner.clone(),
+                };
+                let (inner_exp, inner_out) = expand_exe(&inner_prog)?;
+                exe_out.push_str(&inner_out);
+                let compiled = Compiler::compile(&inner_exp)?;
+                let mut vm = Vm::new_capture();
+                vm.exe_mode = true;
+                vm.load_compiled(&compiled);
+                let _ = vm.set_script_args(&[]);
+                vm.run_function(Rc::clone(&compiled.script))?;
+                exe_out.push_str(&vm.captured);
+                if !vm.stream_buf.is_empty() {
+                    let injected = parse_source(&vm.stream_buf, "<#exe>")?;
+                    let (inj, inj_out) = expand_exe(&injected)?;
+                    exe_out.push_str(&inj_out);
+                    items.extend(inj.items);
+                }
+            }
+            other => items.push(other.clone()),
+        }
+    }
+    Ok((ast::Program { items }, exe_out))
 }
 
 pub fn compile_source(src: &str, file: &str) -> Result<Compiled> {
@@ -104,27 +141,56 @@ pub fn compile_source(src: &str, file: &str) -> Result<Compiled> {
 }
 
 pub fn exec_source(src: &str, file: &str) -> Result<String> {
+    exec_source_opts(src, file, &[], None)
+}
+
+pub fn exec_source_opts(
+    src: &str,
+    file: &str,
+    args: &[String],
+    stdin: Option<&[u8]>,
+) -> Result<String> {
     let compiled = compile_source(src, file)?;
     let mut vm = Vm::new_capture();
+    if let Some(data) = stdin {
+        vm.set_stdin_bytes(data);
+    }
     vm.load_compiled(&compiled);
+    vm.set_script_args(args)?;
     vm.run_function(Rc::clone(&compiled.script))?;
-    Ok(vm.captured)
+    Ok(format!("{}{}", compiled.exe_stdout, vm.captured))
 }
 
 pub fn exec_file(path: &Path) -> Result<String> {
+    exec_file_opts(path, &[], None)
+}
+
+pub fn exec_file_opts(path: &Path, args: &[String], stdin: Option<&[u8]>) -> Result<String> {
     let program = load_program(path)?;
     let compiled = compile_program(&program)?;
     let mut vm = Vm::new_capture();
+    if let Some(data) = stdin {
+        vm.set_stdin_bytes(data);
+    }
     vm.load_compiled(&compiled);
+    vm.set_script_args(args)?;
     vm.run_function(Rc::clone(&compiled.script))?;
-    Ok(vm.captured)
+    Ok(format!("{}{}", compiled.exe_stdout, vm.captured))
 }
 
 pub fn run_file_stdout(path: &Path) -> Result<Value> {
+    run_file_stdout_opts(path, &[])
+}
+
+pub fn run_file_stdout_opts(path: &Path, args: &[String]) -> Result<Value> {
     let program = load_program(path)?;
     let compiled = compile_program(&program)?;
+    if !compiled.exe_stdout.is_empty() {
+        print!("{}", compiled.exe_stdout);
+    }
     let mut vm = Vm::new_stdout();
     vm.load_compiled(&compiled);
+    vm.set_script_args(args)?;
     vm.run_function(Rc::clone(&compiled.script))
 }
 
@@ -559,22 +625,49 @@ Print("%d\n", Inc(41));
     }
 
     #[test]
-    fn nested_function_error() {
-        let err = exec_source("U0 F() { U0 G() { } }", "test.HC")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("nested function `G`"), "{err}");
+    fn nested_function_reads_parent() {
+        let src = r#"
+I64 Add1(I64 x)
+{
+  I64 Inc()
+  {
+    return x + 1;
+  }
+  return Inc;
+}
+Print("%d\n", Add1(41));
+"#;
+        assert_eq!(run(src), "42\n");
     }
 
     #[test]
-    fn exe_error_consumes_block() {
-        let err = exec_source("#exe { Print(\"no\"); }\n", "test.HC")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("#exe {} is a TempleOS compile-time hook"),
-            "{err}"
-        );
+    fn exe_print_and_stream() {
+        let src = r#"
+#exe {
+  Print("from-exe\n");
+  StreamPrint("Print(\"from-stream\\n\");\n");
+}
+"#;
+        assert_eq!(run(src), "from-exe\nfrom-stream\n");
+    }
+
+    #[test]
+    fn script_argc_argv() {
+        let src = r#"
+Print("%d %s\n", argc, argv[0]);
+"#;
+        let out = exec_source_opts(src, "t.HC", &["hello".into()], None).unwrap();
+        assert_eq!(out, "1 hello\n");
+    }
+
+    #[test]
+    fn gets_stdin() {
+        let src = r#"
+U8 *s = GetS;
+Print("%s\n", s);
+"#;
+        let out = exec_source_opts(src, "t.HC", &[], Some(b"abc\n")).unwrap();
+        assert_eq!(out, "abc\n");
     }
 
     #[test]

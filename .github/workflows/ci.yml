@@ -25,3 +25,5 @@ jobs:
         run: cargo test
       - name: compat suite
         run: cargo run -- test compat
+      - name: tools
+        run: cargo run -- test tools

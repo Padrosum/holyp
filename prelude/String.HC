@@ -28,3 +28,32 @@ Bool StrNCmp(U8 *a, U8 *b, I64 n)
   }
   return TRUE;
 }
+
+I64 Str2I64(U8 *s)
+{
+  I64 n = 0, i = 0, sign = 1;
+  if (!s)
+    return 0;
+  if (s[0] == '-') {
+    sign = -1;
+    i++;
+  }
+  while ('0' <= s[i] <= '9') {
+    n = n * 10 + s[i] - '0';
+    i++;
+  }
+  return sign * n;
+}
+
+I64 StrScanI64(U8 *s, I64 *out)
+{
+  I64 i = 0;
+  if (!s || !out)
+    return 0;
+  while (s[i] == ' ' || s[i] == '\t')
+    i++;
+  *out = Str2I64(s + i);
+  while ('0' <= s[i] <= '9' || s[i] == '-')
+    i++;
+  return i;
+}

@@ -19,6 +19,13 @@ fn dump_item(out: &mut String, item: &Item, depth: usize) {
             pad(out, depth);
             out.push_str(&format!("#include \"{path}\"\n"));
         }
+        Item::Exe { items, .. } => {
+            pad(out, depth);
+            out.push_str("#exe\n");
+            for it in items {
+                dump_item(out, it, depth + 1);
+            }
+        }
         Item::Class(c) => {
             pad(out, depth);
             let kind = if c.is_union { "union" } else { "class" };
@@ -190,6 +197,15 @@ fn dump_stmt(out: &mut String, stmt: &Stmt, depth: usize) {
                 None => out.push_str("throw\n"),
             }
         }
+        Stmt::Function(f) => {
+            pad(out, depth);
+            out.push_str(&format!("nested-fn {}\n", f.name));
+            if let Some(body) = &f.body {
+                for s in body {
+                    dump_stmt(out, s, depth + 1);
+                }
+            }
+        }
     }
 }
 
@@ -290,8 +306,8 @@ pub fn stack_effect(op: &Op) -> i32 {
         Op::Const(_) | Op::Nil | Op::True | Op::False => 1,
         Op::Pop => -1,
         Op::Dup => 1,
-        Op::GetLocal(_) | Op::GetGlobal(_) => 1,
-        Op::SetLocal(_) | Op::SetGlobal(_) => 0,
+        Op::GetLocal(_) | Op::GetGlobal(_) | Op::GetUpvalue { .. } => 1,
+        Op::SetLocal(_) | Op::SetGlobal(_) | Op::SetUpvalue { .. } => 0,
         Op::DefineGlobal(_) => -1,
         Op::Add
         | Op::Sub
@@ -321,7 +337,7 @@ pub fn stack_effect(op: &Op) -> i32 {
         Op::Return => -1,
         Op::Print(n) => -(*n as i32) - 1,
         Op::PutChars => -1,
-        Op::AddrLocal(_) | Op::AddrGlobal(_) | Op::AddrFun(_) => 1,
+        Op::AddrLocal(_) | Op::AddrGlobal(_) | Op::AddrFun(_) | Op::AddrUpvalue { .. } => 1,
         Op::Load => 0,
         Op::Store => -1,
         Op::PtrIdx => -1,

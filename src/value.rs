@@ -76,6 +76,12 @@ pub enum NativeId {
     Now,
     GetEnv,
     StrPrint,
+    StreamPrint,
+    GetChar,
+    GetS,
+    Dir,
+    IsDir,
+    MkDir,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +93,7 @@ pub struct Function {
     pub frame_size: u32,
     pub slots: Vec<SlotInfo>,
     pub local_names: Vec<String>,
+    pub enclosing: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -154,6 +161,14 @@ pub enum Op {
     Dup,
     GetLocal(u16),
     SetLocal(u16),
+    GetUpvalue {
+        depth: u8,
+        slot: u16,
+    },
+    SetUpvalue {
+        depth: u8,
+        slot: u16,
+    },
     GetGlobal(u16),
     SetGlobal(u16),
     DefineGlobal(u16),
@@ -193,6 +208,10 @@ pub enum Op {
     PutChars,
     Truncate(TypeTag),
     AddrLocal(u16),
+    AddrUpvalue {
+        depth: u8,
+        slot: u16,
+    },
     AddrGlobal(u16),
     Load,
     Store,

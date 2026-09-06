@@ -43,6 +43,12 @@ pub fn register_natives(vm: &mut Vm) {
         ("Now", Now),
         ("GetEnv", GetEnv),
         ("StrPrint", StrPrint),
+        ("StreamPrint", StreamPrint),
+        ("GetChar", GetChar),
+        ("GetS", GetS),
+        ("Dir", Dir),
+        ("IsDir", IsDir),
+        ("MkDir", MkDir),
     ] {
         vm.globals.insert(name.to_string(), Value::Native(id));
     }
@@ -69,7 +75,7 @@ pub fn dispatch(vm: &mut Vm, id: NativeId, args: &[Value]) -> Result<Value> {
             let rest: Vec<_> = rest
                 .iter()
                 .map(|a| match a {
-                    Value::Ptr(p) if p.width == 1 => Value::Str(vm.stringify(a).into()),
+                    Value::Ptr(_) => Value::Str(vm.stringify(a).into()),
                     _ => a.clone(),
                 })
                 .collect();
@@ -226,12 +232,72 @@ pub fn dispatch(vm: &mut Vm, id: NativeId, args: &[Value]) -> Result<Value> {
             let rest: Vec<_> = rest
                 .iter()
                 .map(|a| match a {
-                    Value::Ptr(p) if p.width == 1 => Value::Str(vm.stringify(a).into()),
+                    Value::Ptr(_) => Value::Str(vm.stringify(a).into()),
                     _ => a.clone(),
                 })
                 .collect();
             let s = format_print(&fmt, &rest)?;
             Ok(vm.intern_str(&s))
+        }
+        NativeId::StreamPrint => {
+            if !vm.exe_mode {
+                return Err(Error::msg(
+                    "StreamPrint is only valid inside #exe {} (compile-time)",
+                ));
+            }
+            let fmt = match args.first() {
+                Some(v) => vm.stringify(v),
+                None => String::new(),
+            };
+            let rest = if args.is_empty() { &[] } else { &args[1..] };
+            let rest: Vec<_> = rest
+                .iter()
+                .map(|a| match a {
+                    Value::Ptr(_) => Value::Str(vm.stringify(a).into()),
+                    _ => a.clone(),
+                })
+                .collect();
+            let s = format_print(&fmt, &rest)?;
+            vm.stream_buf.push_str(&s);
+            Ok(Value::Nil)
+        }
+        NativeId::GetChar => {
+            let buf = vm.read_stdin(1)?;
+            if buf.is_empty() {
+                Ok(Value::I64(-1))
+            } else {
+                Ok(Value::I64(buf[0] as i64))
+            }
+        }
+        NativeId::GetS => match vm.read_stdin_line()? {
+            Some(s) => Ok(vm.intern_str(&s)),
+            None => Ok(Value::Nil),
+        },
+        NativeId::Dir => {
+            let path = vm.stringify(arg(args, 0)?);
+            match std::fs::read_dir(&path) {
+                Ok(rd) => {
+                    let mut names: Vec<String> = rd
+                        .flatten()
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| n != "." && n != "..")
+                        .collect();
+                    names.sort();
+                    Ok(vm.intern_str(&names.join("\n")))
+                }
+                Err(_) => Ok(Value::Nil),
+            }
+        }
+        NativeId::IsDir => {
+            let path = vm.stringify(arg(args, 0)?);
+            Ok(Value::Bool(std::path::Path::new(&path).is_dir()))
+        }
+        NativeId::MkDir => {
+            let path = vm.stringify(arg(args, 0)?);
+            match std::fs::create_dir(&path) {
+                Ok(()) => Ok(Value::I64(0)),
+                Err(_) => Ok(Value::I64(-1)),
+            }
         }
     }
 }

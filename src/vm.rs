@@ -4,7 +4,7 @@ use crate::memory::{self, Heap, Loc, Ptr};
 use crate::value::{Function, NativeId, Op, SlotForm, SlotInfo, TypeTag, Value, cmp_ord};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::rc::Rc;
 use std::thread;
 use std::time::Duration;
@@ -27,6 +27,9 @@ pub struct Vm {
     fun_intern: Vec<Value>,
     files: HashMap<i64, File>,
     next_fd: i64,
+    stdin: Box<dyn Read>,
+    pub exe_mode: bool,
+    pub stream_buf: String,
 }
 
 #[derive(Clone)]
@@ -57,6 +60,7 @@ struct CallFrame {
     base: usize,
     mem: Vec<u8>,
     frame_id: u32,
+    parent_frame_id: Option<u32>,
 }
 
 impl Vm {
@@ -87,6 +91,13 @@ impl Vm {
             fun_intern: Vec::new(),
             files: HashMap::new(),
             next_fd: 3,
+            stdin: if capture {
+                Box::new(std::io::Cursor::new(Vec::<u8>::new()))
+            } else {
+                Box::new(std::io::stdin())
+            },
+            exe_mode: false,
+            stream_buf: String::new(),
         };
         crate::runtime::register_natives(&mut vm);
         vm
@@ -151,6 +162,7 @@ impl Vm {
             base: 0,
             mem,
             frame_id,
+            parent_frame_id: None,
         });
     }
 
@@ -289,6 +301,14 @@ impl Vm {
             Op::SetLocal(i) => {
                 let v = self.peek()?.clone();
                 self.set_local(i, &v)?;
+            }
+            Op::GetUpvalue { depth, slot } => {
+                let v = self.get_upvalue(depth, slot)?;
+                self.push(v);
+            }
+            Op::SetUpvalue { depth, slot } => {
+                let v = self.peek()?.clone();
+                self.set_upvalue(depth, slot, &v)?;
             }
             Op::GetGlobal(i) => {
                 let name = self.name_at(i)?;
@@ -478,7 +498,7 @@ impl Vm {
                 let args: Vec<Value> = args
                     .into_iter()
                     .map(|a| match &a {
-                        Value::Ptr(p) if p.width == 1 => Value::Str(self.stringify(&a).into()),
+                        Value::Ptr(_) => Value::Str(self.stringify(&a).into()),
                         _ => a,
                     })
                     .collect();
@@ -495,6 +515,10 @@ impl Vm {
             }
             Op::AddrLocal(i) => {
                 let p = self.addr_local(i)?;
+                self.push(Value::Ptr(p));
+            }
+            Op::AddrUpvalue { depth, slot } => {
+                let p = self.addr_upvalue(depth, slot)?;
                 self.push(Value::Ptr(p));
             }
             Op::AddrGlobal(i) => {
@@ -700,6 +724,23 @@ impl Vm {
                 let base = self.stack.len();
                 let frame_id = self.next_frame;
                 self.next_frame = self.next_frame.wrapping_add(1);
+                let parent_frame_id = match &func.enclosing {
+                    Some(name) => {
+                        let id = self
+                            .frames
+                            .iter()
+                            .rev()
+                            .find(|f| f.func.name == *name)
+                            .map(|f| f.frame_id);
+                        Some(id.ok_or_else(|| {
+                            self.err(format!(
+                                "nested function `{}` called without enclosing `{name}`",
+                                func.name
+                            ))
+                        })?)
+                    }
+                    None => None,
+                };
                 let mem = vec![0u8; func.frame_size as usize];
                 self.frames.push(CallFrame {
                     func: Rc::clone(&func),
@@ -707,6 +748,7 @@ impl Vm {
                     base,
                     mem,
                     frame_id,
+                    parent_frame_id,
                 });
                 for (i, arg) in named.into_iter().enumerate() {
                     self.set_local(i as u16, &arg)?;
@@ -826,6 +868,57 @@ impl Vm {
         })
     }
 
+    pub fn set_stdin_bytes(&mut self, data: &[u8]) {
+        self.stdin = Box::new(std::io::Cursor::new(data.to_vec()));
+    }
+
+    pub fn set_script_args(&mut self, args: &[String]) -> Result<()> {
+        self.globals
+            .insert("argc".into(), Value::I64(args.len() as i64));
+        let mut ptrs = Vec::new();
+        for a in args {
+            ptrs.push(self.intern_str(a));
+        }
+        let mut argv = self.pack_argv(&ptrs)?;
+        if let Value::Ptr(ref mut p) = argv {
+            p.packed = true;
+            p.width = 8;
+        }
+        self.globals.insert("argv".into(), argv);
+        Ok(())
+    }
+
+    pub fn read_stdin(&mut self, n: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; n];
+        let k = self.stdin.read(&mut buf).unwrap_or(0);
+        buf.truncate(k);
+        Ok(buf)
+    }
+
+    pub fn read_stdin_line(&mut self) -> Result<Option<String>> {
+        let mut buf = Vec::new();
+        let mut saw = false;
+        loop {
+            let mut b = [0u8; 1];
+            match self.stdin.read(&mut b) {
+                Ok(0) if !saw => return Ok(None),
+                Ok(0) => break,
+                Ok(_) => {
+                    saw = true;
+                    if b[0] == b'\n' {
+                        break;
+                    }
+                    if b[0] != b'\r' {
+                        buf.push(b[0]);
+                    }
+                }
+                Err(_) if !saw => return Ok(None),
+                Err(_) => break,
+            }
+        }
+        Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    }
+
     pub fn alloc_bytes(&mut self, data: &[u8]) -> Value {
         let mut bytes = data.to_vec();
         if bytes.last() != Some(&0) {
@@ -895,6 +988,12 @@ impl Vm {
     }
 
     pub fn sys_read(&mut self, fd: i64, dst: &Value, n: usize) -> Result<Value> {
+        if fd == 0 {
+            let buf = self.read_stdin(n)?;
+            let k = buf.len();
+            self.copy_into(dst, &buf)?;
+            return Ok(Value::I64(k as i64));
+        }
         use std::io::Read;
         let mut buf = vec![0u8; n];
         let k = {
@@ -912,8 +1011,12 @@ impl Vm {
     }
 
     pub fn sys_write(&mut self, fd: i64, src: &Value, n: usize) -> Result<Value> {
-        use std::io::Write;
         let buf = self.copy_from(src, n)?;
+        if fd == 1 || fd == 2 {
+            self.write_str(&String::from_utf8_lossy(&buf));
+            return Ok(Value::I64(buf.len() as i64));
+        }
+        use std::io::Write;
         let Some(f) = self.files.get_mut(&fd) else {
             return Ok(Value::I64(-1));
         };
@@ -981,6 +1084,74 @@ impl Vm {
             .cloned()
             .ok_or_else(|| self.err("bad local slot"))?;
         Ok((slot, f.frame_id))
+    }
+
+    fn upvalue_target(&self, depth: u8, slot: u16) -> Result<(SlotInfo, u32)> {
+        let mut fid = self
+            .frames
+            .last()
+            .ok_or_else(|| self.err("no frame"))?
+            .parent_frame_id;
+        let mut left = depth.max(1);
+        while left > 1 {
+            let id = fid.ok_or_else(|| self.err("no enclosing frame"))?;
+            let f = self
+                .frames
+                .iter()
+                .find(|f| f.frame_id == id)
+                .ok_or_else(|| self.err("missing frame"))?;
+            fid = f.parent_frame_id;
+            left -= 1;
+        }
+        let id = fid.ok_or_else(|| self.err("no enclosing frame"))?;
+        let f = self
+            .frames
+            .iter()
+            .find(|f| f.frame_id == id)
+            .ok_or_else(|| self.err("missing frame"))?;
+        let info = f
+            .func
+            .slots
+            .get(slot as usize)
+            .cloned()
+            .ok_or_else(|| self.err("bad upvalue slot"))?;
+        Ok((info, f.frame_id))
+    }
+
+    fn get_upvalue(&self, depth: u8, slot: u16) -> Result<Value> {
+        let (info, frame_id) = self.upvalue_target(depth, slot)?;
+        self.load_slot(
+            Loc::Frame {
+                frame_id,
+                offset: info.offset,
+            },
+            &info,
+        )
+    }
+
+    fn set_upvalue(&mut self, depth: u8, slot: u16, v: &Value) -> Result<()> {
+        let (info, frame_id) = self.upvalue_target(depth, slot)?;
+        self.store_slot(
+            Loc::Frame {
+                frame_id,
+                offset: info.offset,
+            },
+            &info,
+            v,
+        )
+    }
+
+    fn addr_upvalue(&self, depth: u8, slot: u16) -> Result<Ptr> {
+        let (info, frame_id) = self.upvalue_target(depth, slot)?;
+        Ok(Ptr {
+            loc: Loc::Frame {
+                frame_id,
+                offset: info.offset,
+            },
+            width: info.stride.max(1) as u8,
+            signed: info.signed,
+            packed: false,
+        })
     }
 
     fn get_local(&self, i: u16) -> Result<Value> {

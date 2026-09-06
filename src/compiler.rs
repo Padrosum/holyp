@@ -12,6 +12,14 @@ struct Local {
     slot: u16,
 }
 
+#[derive(Clone)]
+struct ParentSlot {
+    name: String,
+    slot: u16,
+    ty: Ty,
+    depth: u8,
+}
+
 struct LoopCtx {
     break_jumps: Vec<usize>,
 }
@@ -43,6 +51,8 @@ pub struct Compiler {
     frame_size: u32,
     last_class: Option<String>,
     local_names: Vec<String>,
+    fn_name: String,
+    parent_slots: Vec<ParentSlot>,
 }
 
 pub struct Compiled {
@@ -50,6 +60,7 @@ pub struct Compiled {
     pub functions: HashMap<String, Rc<Function>>,
     pub global_slots: HashMap<String, SlotInfo>,
     pub global_size: u32,
+    pub exe_stdout: String,
 }
 
 impl Compiler {
@@ -85,6 +96,8 @@ impl Compiler {
             frame_size: 0,
             last_class: None,
             local_names: Vec::new(),
+            fn_name: "<script>".into(),
+            parent_slots: Vec::new(),
         }
     }
 
@@ -124,12 +137,16 @@ impl Compiler {
                 }
             }
         }
+        c.global_types.entry("argc".into()).or_insert(Ty::I64);
+        c.global_types
+            .entry("argv".into())
+            .or_insert(Ty::Ptr(Box::new(Ty::Ptr(Box::new(Ty::U8)))));
 
         for item in &program.items {
             if let Item::Function(f) = item
                 && f.body.is_some()
             {
-                let compiled = compile_function(
+                let (compiled, nested) = compile_function(
                     f,
                     &c.functions,
                     &c.natives,
@@ -137,15 +154,18 @@ impl Compiler {
                     &c.layouts,
                     &c.global_slots,
                     &c.global_types,
+                    Vec::new(),
+                    None,
                 )?;
                 c.compiled_fns.insert(f.name.clone(), compiled);
+                c.compiled_fns.extend(nested);
             }
         }
 
         for item in &program.items {
             match item {
                 Item::Stmt(s) => c.compile_stmt(s)?,
-                Item::Function(_) | Item::Class(_) | Item::Include { .. } => {}
+                Item::Function(_) | Item::Class(_) | Item::Include { .. } | Item::Exe { .. } => {}
             }
         }
 
@@ -162,6 +182,7 @@ impl Compiler {
             frame_size: c.frame_size,
             slots: c.slots,
             local_names: c.local_names,
+            enclosing: None,
         });
 
         Ok(Compiled {
@@ -169,6 +190,7 @@ impl Compiler {
             functions: c.compiled_fns,
             global_slots: c.global_slots,
             global_size: c.global_size,
+            exe_stdout: String::new(),
         })
     }
 
@@ -275,6 +297,58 @@ impl Compiler {
         self.locals.iter().find(|l| l.slot == slot).map(|l| &l.ty)
     }
 
+    fn resolve_upvalue(&self, name: &str) -> Option<(u8, u16, Ty)> {
+        self.parent_slots
+            .iter()
+            .rev()
+            .find(|p| p.name == name)
+            .map(|p| (p.depth, p.slot, p.ty.clone()))
+    }
+
+    fn compile_nested_fn(&mut self, f: &FnDecl) -> Result<()> {
+        if f.body.is_none() {
+            return Err(Error::at(
+                f.span.clone(),
+                format!("nested function `{}` needs a body", f.name),
+            ));
+        }
+        let mut parent_slots = self.parent_slots.clone();
+        for p in &mut parent_slots {
+            p.depth = p.depth.saturating_add(1);
+        }
+        for loc in &self.locals {
+            parent_slots.push(ParentSlot {
+                name: loc.name.clone(),
+                slot: loc.slot,
+                ty: loc.ty.clone(),
+                depth: 1,
+            });
+        }
+        self.functions.insert(
+            f.name.clone(),
+            FnInfo {
+                arity: f.params.len() as u8,
+                variadic: f.variadic,
+                defaults: f.params.iter().map(|p| p.default.clone()).collect(),
+            },
+        );
+        self.defined_fns.insert(f.name.clone());
+        let (compiled, nested) = compile_function(
+            f,
+            &self.functions,
+            &self.natives,
+            &self.defined_fns,
+            &self.layouts,
+            &self.global_slots,
+            &self.global_types,
+            parent_slots,
+            Some(self.fn_name.clone()),
+        )?;
+        self.compiled_fns.insert(f.name.clone(), compiled);
+        self.compiled_fns.extend(nested);
+        Ok(())
+    }
+
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<()> {
         match stmt {
             Stmt::Empty => Ok(()),
@@ -364,6 +438,7 @@ impl Compiler {
             }
             Stmt::Try { body, catch_b } => self.compile_try(body, catch_b),
             Stmt::Throw(e) => self.compile_throw(e.as_ref()),
+            Stmt::Function(f) => self.compile_nested_fn(f),
         }
     }
 
@@ -898,6 +973,10 @@ impl Compiler {
             self.emit(Op::GetLocal(slot), span.clone());
             return Ok(());
         }
+        if let Some((depth, slot, _)) = self.resolve_upvalue(name) {
+            self.emit(Op::GetUpvalue { depth, slot }, span.clone());
+            return Ok(());
+        }
         match name {
             "except_ch" => {
                 self.emit(Op::GetExcept, span.clone());
@@ -977,6 +1056,20 @@ impl Compiler {
                         self.emit(Op::Truncate(TypeTag::from_ty(ty)), span.clone());
                     }
                     self.emit(Op::SetLocal(slot), span.clone());
+                    if postfix {
+                        self.emit(Op::Pop, span.clone());
+                    }
+                    return Ok(());
+                }
+                if let Some((depth, slot, ty)) = self.resolve_upvalue(name) {
+                    self.emit(Op::GetUpvalue { depth, slot }, span.clone());
+                    if postfix {
+                        self.emit(Op::Dup, span.clone());
+                    }
+                    self.emit_const(Value::I64(delta), span.clone());
+                    self.emit(Op::Add, span.clone());
+                    self.emit(Op::Truncate(TypeTag::from_ty(&ty)), span.clone());
+                    self.emit(Op::SetUpvalue { depth, slot }, span.clone());
                     if postfix {
                         self.emit(Op::Pop, span.clone());
                     }
@@ -1138,6 +1231,9 @@ impl Compiler {
                         self.emit(Op::Truncate(TypeTag::from_ty(&ty)), span.clone());
                     }
                     self.emit(Op::SetLocal(slot), span.clone());
+                } else if let Some((depth, slot, ty)) = self.resolve_upvalue(name) {
+                    self.emit(Op::Truncate(TypeTag::from_ty(&ty)), span.clone());
+                    self.emit(Op::SetUpvalue { depth, slot }, span.clone());
                 } else if name == "except_ch" {
                     self.emit(Op::SetExcept, span.clone());
                 } else if name == "catch_except" {
@@ -1317,6 +1413,10 @@ impl Compiler {
             self.emit(Op::AddrLocal(slot), span.clone());
             return Ok(self.local_ty(slot).cloned().unwrap_or(Ty::I64));
         }
+        if let Some((depth, slot, ty)) = self.resolve_upvalue(name) {
+            self.emit(Op::AddrUpvalue { depth, slot }, span.clone());
+            return Ok(ty);
+        }
         if self.global_slots.contains_key(name) {
             let i = self.chunk.add_const(Value::Str(name.to_string().into()));
             self.emit(Op::AddrGlobal(i), span.clone());
@@ -1426,6 +1526,9 @@ impl Compiler {
                 if let Some(slot) = self.resolve_local(name) {
                     return self.local_ty(slot).cloned().unwrap_or(Ty::I64);
                 }
+                if let Some((_, _, ty)) = self.resolve_upvalue(name) {
+                    return ty;
+                }
                 self.global_types.get(name).cloned().unwrap_or(Ty::I64)
             }
             Expr::Unary {
@@ -1521,6 +1624,7 @@ fn fs_special(base: &Expr, name: &str) -> Option<FsReg> {
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn compile_function(
     f: &FnDecl,
     functions: &HashMap<String, FnInfo>,
@@ -1529,7 +1633,9 @@ fn compile_function(
     layouts: &HashMap<String, Layout>,
     global_slots: &HashMap<String, SlotInfo>,
     global_types: &HashMap<String, Ty>,
-) -> Result<Rc<Function>> {
+    parent_slots: Vec<ParentSlot>,
+    enclosing: Option<String>,
+) -> Result<(Rc<Function>, HashMap<String, Rc<Function>>)> {
     let Some(body) = &f.body else {
         return Err(Error::at(f.span.clone(), "function has no body"));
     };
@@ -1540,6 +1646,8 @@ fn compile_function(
     c.layouts = layouts.clone();
     c.global_slots = global_slots.clone();
     c.global_types = global_types.clone();
+    c.fn_name = f.name.clone();
+    c.parent_slots = parent_slots;
     c.scope_depth = 1;
     for p in &f.params {
         c.add_local(p.name.clone(), p.ty.clone());
@@ -1554,7 +1662,7 @@ fn compile_function(
     c.chunk.emit(Op::Nil, f.span.clone());
     c.chunk.emit(Op::Return, f.span.clone());
     c.patch_gotos()?;
-    Ok(Rc::new(Function {
+    let fun = Rc::new(Function {
         name: f.name.clone(),
         arity: f.params.len() as u8,
         variadic: f.variadic,
@@ -1562,7 +1670,9 @@ fn compile_function(
         frame_size: c.frame_size,
         slots: c.slots,
         local_names: c.local_names,
-    }))
+        enclosing,
+    });
+    Ok((fun, c.compiled_fns))
 }
 
 pub fn native_sigs() -> Vec<(&'static str, u8, bool)> {
@@ -1605,5 +1715,11 @@ pub fn native_sigs() -> Vec<(&'static str, u8, bool)> {
         ("Now", 0, false),
         ("GetEnv", 1, false),
         ("StrPrint", 1, true),
+        ("StreamPrint", 1, true),
+        ("GetChar", 0, false),
+        ("GetS", 0, false),
+        ("Dir", 1, false),
+        ("IsDir", 1, false),
+        ("MkDir", 1, false),
     ]
 }

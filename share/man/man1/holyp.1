@@ -1,10 +1,15 @@
 .\" Man page for holyp
-.TH HOLYP 1 "September 2026" "holyp 1.0.0" "User Commands"
+.TH HOLYP 1 "September 2026" "holyp 1.6.0" "User Commands"
 .SH NAME
 holyp \- HolyC bytecode virtual machine
 .SH SYNOPSIS
 .B holyp
-[\fIfile.HC\fR]
+[\fIfile.HC\fR [\fIarg\fR ...]]
+.br
+.B holyp
+.I file.HC
+.B \-\-
+[\fIarg\fR ...]
 .br
 .B holyp
 .B \-e
@@ -32,7 +37,13 @@ holyp \- HolyC bytecode virtual machine
 .SH DESCRIPTION
 HolyP compiles a HolyC source file to stack bytecode and runs it on a
 virtual machine. There is no required Main; top-level statements execute
-in order. With no arguments, an interactive REPL is started.
+in order. Arguments after the source file (or after
+.B \-\-
+) are the script's
+.B argc
+/
+.B argv
+. With no arguments, an interactive REPL is started.
 .P
 This is a language VM, not a TempleOS emulator.
 .SH OPTIONS
@@ -52,9 +63,13 @@ Step through bytecode. Commands: n, c, b [file:]line, p name, bt, l, q.
 .B test \fIdir\fR
 Run every \fI.HC\fR file under \fIdir\fR. A first-line comment
 .B // expect:
-or
+,
 .B // error:
-sets the expected stdout or error substring. A sibling
+,
+.B // args:
+or
+.B // stdin:
+sets the expected stdout, error substring, script arguments, or stdin. A sibling
 .I file.HC.out
 is compared as a golden file.
 .TP
