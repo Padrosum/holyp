@@ -12,6 +12,12 @@ pub struct Parser {
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
         let mut types = HashSet::new();
+        types.insert("I8i".into());
+        types.insert("U8i".into());
+        types.insert("I16i".into());
+        types.insert("U16i".into());
+        types.insert("I32i".into());
+        types.insert("U32i".into());
         types.insert("I64i".into());
         types.insert("U64i".into());
         Self {
@@ -121,6 +127,11 @@ impl Parser {
                 self.span(),
                 "HolyC has no #define (Terry was not a fan)",
             )),
+            TokenKind::Assert => Ok(Item::Stmt(self.parse_assert()?)),
+            TokenKind::HelpIndex | TokenKind::HelpFile => {
+                self.skip_help();
+                Ok(Item::Stmt(Stmt::Empty))
+            }
             TokenKind::Exe => {
                 let span = self.span();
                 self.bump();
@@ -180,11 +191,61 @@ impl Parser {
         self.types.insert(name.clone());
         self.eat(TokenKind::LBrace)?;
         let mut fields = Vec::new();
+        let mut methods = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof) {
+            while matches!(self.peek(), TokenKind::Public | TokenKind::Extern) {
+                self.bump();
+            }
             let ty = self.parse_type()?;
-            loop {
-                let fname = self.expect_ident()?;
-                let mut fty = ty.clone();
+            let fname = self.expect_ident()?;
+            if self.match_k(TokenKind::LParen) {
+                let name_span = self.prev_span();
+                let (mut params, variadic) = self.parse_params()?;
+                self.eat(TokenKind::RParen)?;
+                params.insert(
+                    0,
+                    Param {
+                        ty: Ty::Ptr(Box::new(Ty::Class(name.clone()))),
+                        name: "this".into(),
+                        default: None,
+                    },
+                );
+                let body = if self.match_k(TokenKind::LBrace) {
+                    Some(self.parse_block_body()?)
+                } else {
+                    self.expect_semi()?;
+                    None
+                };
+                methods.push(FnDecl {
+                    name: format!("{name}.{fname}"),
+                    ret: ty,
+                    params,
+                    variadic,
+                    body,
+                    span: name_span,
+                });
+                continue;
+            }
+            let mut fty = ty.clone();
+            if self.match_k(TokenKind::LBracket) {
+                let n = match self.peek() {
+                    TokenKind::Int(n) => {
+                        let n = *n;
+                        self.bump();
+                        Some(n)
+                    }
+                    _ => None,
+                };
+                self.eat(TokenKind::RBracket)?;
+                fty = Ty::Array(Box::new(fty), n);
+            }
+            fields.push(Field {
+                ty: fty,
+                name: fname,
+            });
+            while self.match_k(TokenKind::Comma) {
+                let extra = self.expect_ident()?;
+                let mut extra_ty = ty.clone();
                 if self.match_k(TokenKind::LBracket) {
                     let n = match self.peek() {
                         TokenKind::Int(n) => {
@@ -195,16 +256,12 @@ impl Parser {
                         _ => None,
                     };
                     self.eat(TokenKind::RBracket)?;
-                    fty = Ty::Array(Box::new(fty), n);
+                    extra_ty = Ty::Array(Box::new(extra_ty), n);
                 }
                 fields.push(Field {
-                    ty: fty,
-                    name: fname,
+                    ty: extra_ty,
+                    name: extra,
                 });
-                if self.match_k(TokenKind::Comma) {
-                    continue;
-                }
-                break;
             }
             self.expect_semi()?;
         }
@@ -213,6 +270,7 @@ impl Parser {
         Ok(ClassDecl {
             name,
             fields,
+            methods,
             is_union,
             span,
         })
@@ -296,7 +354,17 @@ impl Parser {
             TokenKind::U64 => Ty::U64,
             TokenKind::F64 => Ty::F64,
             TokenKind::Bool => Ty::Bool,
-            TokenKind::Ident(s) => Ty::Class(s),
+            TokenKind::Ident(s) => match s.as_str() {
+                "I8i" => Ty::I8,
+                "U8i" => Ty::U8,
+                "I16i" => Ty::I16,
+                "U16i" => Ty::U16,
+                "I32i" => Ty::I32,
+                "U32i" => Ty::U32,
+                "I64i" => Ty::I64,
+                "U64i" => Ty::U64,
+                _ => Ty::Class(s),
+            },
             other => {
                 return Err(Error::at(
                     self.prev_span(),
@@ -318,6 +386,22 @@ impl Parser {
                 format!("expected identifier, found {other:?}"),
             )),
         }
+    }
+
+    fn parse_assert(&mut self) -> Result<Stmt> {
+        let span = self.span();
+        self.bump();
+        let expr = self.parse_expr()?;
+        self.match_k(TokenKind::Semicolon);
+        Ok(Stmt::Assert { expr, span })
+    }
+
+    fn skip_help(&mut self) {
+        self.bump();
+        if matches!(self.peek(), TokenKind::String(_)) {
+            self.bump();
+        }
+        self.match_k(TokenKind::Semicolon);
     }
 
     fn parse_block_body(&mut self) -> Result<Vec<Stmt>> {
@@ -342,6 +426,11 @@ impl Parser {
             TokenKind::Switch => self.parse_switch(),
             TokenKind::Try => self.parse_try(),
             TokenKind::Throw => self.parse_throw(),
+            TokenKind::Assert => self.parse_assert(),
+            TokenKind::HelpIndex | TokenKind::HelpFile => {
+                self.skip_help();
+                Ok(Stmt::Empty)
+            }
             TokenKind::Return => {
                 self.bump();
                 let e = if matches!(self.peek(), TokenKind::Semicolon) {
@@ -554,7 +643,7 @@ impl Parser {
     fn parse_for(&mut self) -> Result<Stmt> {
         self.bump();
         self.eat(TokenKind::LParen)?;
-        let init = if matches!(self.peek(), TokenKind::Semicolon) {
+        let init = if self.match_k(TokenKind::Semicolon) {
             None
         } else if self.is_type_start(self.peek()) {
             let ty = self.parse_type()?;
@@ -759,8 +848,25 @@ impl Parser {
     }
 
     fn parse_assign(&mut self) -> Result<Expr> {
-        let left = self.parse_or()?;
+        let left = self.parse_ternary()?;
         self.parse_assign_left(left)
+    }
+
+    fn parse_ternary(&mut self) -> Result<Expr> {
+        let cond = self.parse_or()?;
+        if !self.match_k(TokenKind::Question) {
+            return Ok(cond);
+        }
+        let span = self.prev_span();
+        let then_e = self.parse_expr()?;
+        self.eat(TokenKind::Colon)?;
+        let else_e = self.parse_ternary()?;
+        Ok(Expr::Ternary {
+            cond: Box::new(cond),
+            then_e: Box::new(then_e),
+            else_e: Box::new(else_e),
+            span,
+        })
     }
 
     fn parse_assign_left(&mut self, left: Expr) -> Result<Expr> {

@@ -28,7 +28,7 @@ HolyC is not C. Notable differences that matter here:
 - Comparisons may chain: `13 <= age < 20`.
 - `switch` has range cases (`case 2...4:`) and optional `start:` / `end:` blocks.
 
-HolyP implements a documented subset of that language (v1.6). Graphics, DolDoc, the TempleOS kernel, and inline assembly are out of scope.
+HolyP implements a documented subset of that language (v1.10 Veronica). Graphics, DolDoc, the TempleOS kernel, and inline assembly are out of scope.
 
 ## What is HolyP?
 
@@ -70,7 +70,9 @@ Values are widened to 64-bit when used. **Stores truncate** to the declared widt
 I8 tiny = 0x12345678;   // kept as 0x78
 ```
 
-Literals: decimal `42`, hex `0x2A`, binary `0b1010`, floats `3.14`, chars `'A'`, packed chars `'AB'`, strings `"hi"`.
+Literals: decimal `42`, hex `0x2A`, binary `0b1010`, floats `3.14`, chars `'A'`, packed chars `'AB'`, strings `"hi"`. TempleOS integer aliases `I8i` … `U64i` are the same widths as `I8` … `U64`.
+
+The ternary operator is C-shaped: `cond ? a : b`.
 
 See [`examples/types.HC`](examples/types.HC).
 
@@ -181,6 +183,10 @@ See [`examples/memory.HC`](examples/memory.HC).
 class Point {
   I64 x;
   I64 y;
+  I64 Len2()
+  {
+    return x * x + y * y;   // bare `x` is `this->x`
+  }
 };
 
 U0 Show(Point *p, U8 *name = lastclass)
@@ -191,10 +197,11 @@ U0 Show(Point *p, U8 *name = lastclass)
 Point q;
 q.x = 3;
 q.y = 4;
-Show(&q);   // name is "Point"
+Show(&q);                 // name is "Point"
+Print("len2=%d\n", q.Len2);
 ```
 
-`lastclass` as a default argument is the type name of the **previous** argument. See [`examples/class.HC`](examples/class.HC).
+Member functions take an implicit `this` (`Point *`). Call them as `obj.Method` / `obj.Method()` or `ptr->Method()`. `lastclass` as a default argument is the type name of the **previous** argument. See [`examples/class.HC`](examples/class.HC).
 
 ## Exceptions
 
@@ -217,11 +224,13 @@ See [`examples/try.HC`](examples/try.HC).
 #include "Prelude.HC"
 ```
 
-Search order: directory of the including file, then `HOLYP_PATH`, `$XDG_DATA_HOME/holyp`, `~/.local/share/holyp`, and the shipped `prelude/` directory. Duplicate includes are skipped.
+Search order: directory of the including file, then `HOLYP_PATH`, `$XDG_DATA_HOME/holyp`, `~/.local/share/holyp`, `/usr/share/holyp`, the shipped `prelude/` directory, and the **prelude files embedded in the binary**. Duplicate includes are skipped. `cargo install` is enough for `#include "Prelude.HC"`.
 
-`#include "Prelude.HC"` pulls in case-insensitive / bounded string compare, intrusive queues (`CQue`), and a small hash table. `start` is a **keyword** (sub-switch); do not use it as a field name — the prelude uses `beg`.
+`#include "Prelude.HC"` pulls in case-insensitive / bounded string compare, `StrLastOcc` / `StrNCpy`, intrusive queues (`CQue`), a hash table that **grows** (`HashAdd` / `HashFind` / `HashRem`), and thin file wrappers. `start` is a **keyword** (sub-switch); do not use it as a field name — the prelude uses `beg`.
 
-Host ABI (files, time, environment, dirs): `FileRead` / `FileWrite` / `FileExists`, `Now`, `GetEnv`, `StrPrint`, `Dir` / `IsDir` / `MkDir`, plus `SysOpen` / `SysClose` / `SysRead` / `SysWrite` (fds 0/1/2 are stdin/stdout/stderr). `GetChar` / `GetS` read stdin. REPL `#include` is supported.
+`#assert expr` is a compile-time check when `expr` is a constant; otherwise it becomes a runtime throw. `#help_index` and `#help_file` are ignored (TempleOS doc noise).
+
+Host ABI (files, time, environment, dirs): `FileRead` / `FileWrite` / `FileExists` / `FileSize`, `Del` / `Copy` / `Move` / `RmDir`, `Now`, `GetEnv`, `StrPrint`, `Dir` / `IsDir` / `MkDir`, plus `SysOpen` / `SysClose` / `SysRead` / `SysWrite` (fds 0/1/2 are stdin/stdout/stderr). `Dir("*.HC")` globs one directory; a second true argument walks recursively. `GetChar` / `GetS` read stdin. REPL `#include` is supported.
 
 See [`examples/include.HC`](examples/include.HC), [`examples/stdlib.HC`](examples/stdlib.HC), [`examples/files.HC`](examples/files.HC), [`examples/host.HC`](examples/host.HC).
 
@@ -267,7 +276,7 @@ Print("%d %s\n", argc, argv[0]);
 
 `argc` is the count of those args; `argv[0]` is the first user argument (not the program name). `GetS` / `GetChar` read stdin. `Exit(n)` is the process status.
 
-First-party tools in [`tools/`](tools/): `wc.HC`, `uniq.HC`, `env.HC`, `cat.HC`. Structure: `#include` prelude if needed, read `argc`/`argv` or stdin, `FileRead`/`Print`, `Exit` only if you mean to kill the process.
+First-party tools in [`tools/`](tools/): `wc.HC`, `uniq.HC`, `env.HC`, `cat.HC`. With no args, `wc` and `cat` read stdin (so they work in a pipe). Structure: `#include` prelude if needed, read `argc`/`argv` or stdin, `FileRead`/`Print`, `Exit` only if you mean to kill the process.
 
 ## Builtins (short list)
 
@@ -364,7 +373,7 @@ HolyC, C değildir. Burada işe yarayan farklar:
 - Karşılaştırmalar zincirlenebilir: `13 <= age < 20`.
 - `switch` aralık kabul eder (`case 2...4:`) ve isteğe bağlı `start:` / `end:` blokları vardır.
 
-HolyP bu dilin belgelenmiş bir alt kümesini uygular (v1.0). Grafik, DolDoc, TempleOS çekirdeği ve satır içi assembly kapsam dışıdır.
+HolyP bu dilin belgelenmiş bir alt kümesini uygular (v1.10 Veronica). Grafik, DolDoc, TempleOS çekirdeği ve satır içi assembly kapsam dışıdır.
 
 ## HolyP nedir?
 
@@ -404,7 +413,7 @@ Kullanımda değerler 64 bite genişler. **Atama**, bildirilen genişliğe **kes
 I8 tiny = 0x12345678;   // 0x78 kalır
 ```
 
-Sabitler: ondalık `42`, onaltılık `0x2A`, ikili `0b1010`, kayan `3.14`, karakter `'A'`, paketlenmiş karakter `'AB'`, dize `"hi"`.
+Sabitler: ondalık `42`, onaltılık `0x2A`, ikili `0b1010`, kayan `3.14`, karakter `'A'`, paketlenmiş karakter `'AB'`, dize `"hi"`. TempleOS takma adları `I8i` … `U64i` aynı genişliklerdir. Üçlü işlem: `cond ? a : b`.
 
 Örnek: [`examples/types.HC`](examples/types.HC).
 
@@ -512,6 +521,10 @@ Free(s);
 class Point {
   I64 x;
   I64 y;
+  I64 Len2()
+  {
+    return x * x + y * y;   // çıplak `x` → `this->x`
+  }
 };
 
 U0 Show(Point *p, U8 *name = lastclass)
@@ -522,10 +535,11 @@ U0 Show(Point *p, U8 *name = lastclass)
 Point q;
 q.x = 3;
 q.y = 4;
-Show(&q);   // name = "Point"
+Show(&q);                 // name = "Point"
+Print("len2=%d\n", q.Len2);
 ```
 
-Varsayılan argüman olarak `lastclass`, **önceki** argümanın tür adıdır. Örnek: [`examples/class.HC`](examples/class.HC).
+Üye fonksiyonlar örtük `this` (`Point *`) alır. Çağrı: `obj.Method` / `obj.Method()` / `ptr->Method()`. Varsayılan argüman olarak `lastclass`, **önceki** argümanın tür adıdır. Örnek: [`examples/class.HC`](examples/class.HC).
 
 ## İstisnalar
 
@@ -548,11 +562,13 @@ try {
 #include "Prelude.HC"
 ```
 
-Arama sırası: dahil eden dosyanın dizini, sonra `HOLYP_PATH`, `$XDG_DATA_HOME/holyp`, `~/.local/share/holyp` ve gelen `prelude/` dizini. Tekrarlanan include’lar atlanır.
+Arama sırası: dahil eden dosyanın dizini, sonra `HOLYP_PATH`, XDG, `~/.local/share/holyp`, `/usr/share/holyp`, `prelude/` ve **ikiliye gömülü prelude**. Tekrarlanan include’lar atlanır. `cargo install` sonrası `#include "Prelude.HC"` yeter.
 
-`#include "Prelude.HC"` büyük/küçük harf duyarsız ve sınırlı dize karşılaştırma, gömülü kuyruk (`CQue`) ve küçük bir hash tablosu getirir. `start` bir **anahtar sözcüktür** (alt-switch); alan adı olarak kullanmayın — prelude `beg` kullanır.
+`#include "Prelude.HC"` dize yardımcıları, `CQue`, büyüyen hash (`HashRem` dahil) ve dosya sarmalayıcıları getirir. `start` bir **anahtar sözcüktür**; prelude `beg` kullanır.
 
-Konak ABI: `FileRead` / `FileWrite` / `FileExists`, `Now`, `GetEnv`, `StrPrint`, `Dir` / `IsDir` / `MkDir`, `SysOpen` / `SysClose` / `SysRead` / `SysWrite` (0/1/2 stdin/stdout/stderr). `GetChar` / `GetS` stdin okur. REPL `#include` çalışır.
+`#assert expr` mümkünse derleme zamanı kontrolüdür. `#help_index` / `#help_file` yok sayılır.
+
+Konak ABI: `FileRead` / `FileWrite` / `FileExists` / `FileSize`, `Del` / `Copy` / `Move` / `RmDir`, `Now`, `GetEnv`, `StrPrint`, `Dir` / `IsDir` / `MkDir`, `SysOpen` / `SysClose` / `SysRead` / `SysWrite`. `Dir("*.HC")` glob; ikinci argüman doğruysa özyineleme. `GetChar` / `GetS` stdin okur.
 
 Örnekler: [`examples/include.HC`](examples/include.HC), [`examples/stdlib.HC`](examples/stdlib.HC), [`examples/files.HC`](examples/files.HC), [`examples/host.HC`](examples/host.HC).
 

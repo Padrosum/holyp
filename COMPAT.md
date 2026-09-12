@@ -1,6 +1,6 @@
 # Compatibility (1.x)
 
-HolyP 1.x guarantees **source compatibility** for the HolyC subset documented in the README. A program that ran on 1.0 keeps the same observable behavior on later 1.x releases for that subset. Features added in 1.2–1.6 (`#exe`, nested functions, script `argc`/`argv`, `Dir`, …) are also frozen once present.
+HolyP 1.x guarantees **source compatibility** for the HolyC subset documented in the README. A program that ran on 1.0 keeps the same observable behavior on later 1.x releases for that subset. Features added in 1.2–1.10 (`#exe`, nested functions, script `argc`/`argv`, `Dir`, class methods, `?:`, …) are also frozen once present.
 
 Bytecode is **not** frozen. `Op` layouts, packed-pointer bits, and `Chunk` encoding may change without a major version bump. Recompile from source.
 
@@ -26,6 +26,13 @@ holyp test compat
 | `exe.HC` | `#exe { Print }` |
 | `args.HC` | Script `argc` / `argv` (`// args:`) |
 | `dirs.HC` | `IsDir` |
+| `glob.HC` | `Dir("compat/*.HC")` |
+| `files.HC` | `FileCopy` / `FileSize` / `FileDel` |
+| `methods.HC` | Class member functions, `this` |
+| `ternary.HC` | `?:` |
+| `aliases.HC` | `I32i` |
+| `assert.HC` | `#assert`, `#help_index` |
+| `hash.HC` | `HashGrow` / `HashRem` |
 | `include.HC` | `#include` |
 | `goto.HC` | `goto` instead of `continue` |
 
@@ -39,8 +46,8 @@ Each file starts with `// expect:` (and optional `// args:` / `// stdin:`) and t
 - Script `argc`/`argv`, `GetChar` / `GetS`
 - Control flow listed in the README, including sub-switch `start:`/`end:`
 - Frame/global byte memory, heap pointers, interned `U8*` strings
-- `#include` search path and the host ABI names (`SysOpen`, `FileRead`, `Now`, `Dir`, …)
-- Prelude APIs in `prelude/` (`CQue`, `HashTable`, `StrICmp`, `Str2I64`, `DirLineCnt`, …)
+- `#include` search path (including the embedded prelude) and the host ABI names (`SysOpen`, `FileRead`, `Now`, `Dir`, `Del`, `Copy`, …)
+- Prelude APIs in `prelude/` (`CQue`, `HashTable`, `StrICmp`, `Str2I64`, `DirLineCnt`, `HashRem`, …)
 
 ## What may still change in 1.x
 

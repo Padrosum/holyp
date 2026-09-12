@@ -35,19 +35,27 @@ pub fn parse_source(src: &str, file: &str) -> Result<ast::Program> {
     let tokens = Lexer::new(src, file)
         .tokenize()
         .map_err(|e| e.with_source(src))?;
+    let mut seen = HashSet::new();
+    let parent = Path::new(file).parent().unwrap_or_else(|| Path::new("."));
+    let mut tokens = splice_includes(tokens, parent, &mut seen).map_err(|e| e.with_source(src))?;
+    finish_tokens(&mut tokens, file);
     Parser::new(tokens).parse().map_err(|e| e.with_source(src))
 }
 
 pub fn load_program(path: &Path) -> Result<ast::Program> {
     let mut seen = HashSet::new();
     let mut tokens = load_tokens(path, &mut seen)?;
+    finish_tokens(&mut tokens, &path.to_string_lossy());
+    Parser::new(tokens).parse()
+}
+
+fn finish_tokens(tokens: &mut Vec<Token>, file: &str) {
     tokens.retain(|t| !matches!(t.kind, TokenKind::Eof));
     let span = tokens
         .last()
         .map(|t| t.span.clone())
-        .unwrap_or_else(|| error::Span::new(path.to_string_lossy(), 1, 1));
+        .unwrap_or_else(|| error::Span::new(file, 1, 1));
     tokens.push(Token::new(TokenKind::Eof, span));
-    Parser::new(tokens).parse()
 }
 
 fn load_tokens(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<Vec<Token>> {
@@ -61,6 +69,31 @@ fn load_tokens(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<Vec<Token>> {
         .tokenize()
         .map_err(|e| e.with_source(&src))?;
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    splice_includes(tokens, parent, seen)
+}
+
+fn load_include(src: include::IncludeSrc, seen: &mut HashSet<PathBuf>) -> Result<Vec<Token>> {
+    match src {
+        include::IncludeSrc::Path(p) => load_tokens(&p, seen),
+        include::IncludeSrc::Embedded { name, src } => {
+            let key = PathBuf::from(format!("<embedded:{name}>"));
+            if !seen.insert(key) {
+                return Ok(Vec::new());
+            }
+            let file = format!("<prelude/{name}>");
+            let tokens = Lexer::new(src, &file)
+                .tokenize()
+                .map_err(|e| e.with_source(src))?;
+            splice_includes(tokens, Path::new("<prelude>"), seen)
+        }
+    }
+}
+
+fn splice_includes(
+    tokens: Vec<Token>,
+    from_dir: &Path,
+    seen: &mut HashSet<PathBuf>,
+) -> Result<Vec<Token>> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -82,13 +115,15 @@ fn load_tokens(path: &Path, seen: &mut HashSet<PathBuf>) -> Result<Vec<Token>> {
             if matches!(tokens.get(i).map(|t| &t.kind), Some(TokenKind::Semicolon)) {
                 i += 1;
             }
-            let Some(inc_path) = include::resolve_include(parent, &inc) else {
+            let Some(src) = include::resolve_include(from_dir, &inc) else {
                 return Err(Error::at(span, format!("cannot #include \"{inc}\"")));
             };
-            out.extend(load_tokens(&inc_path, seen)?);
+            out.extend(load_include(src, seen)?);
             continue;
         }
-        out.push(tokens[i].clone());
+        if !matches!(tokens[i].kind, TokenKind::Eof) {
+            out.push(tokens[i].clone());
+        }
         i += 1;
     }
     Ok(out)
@@ -779,5 +814,52 @@ U8 *q = &x;
 Print("%d\n", p == q);
 "#;
         assert_eq!(run(src), "1\n");
+    }
+
+    #[test]
+    fn ternary_expr() {
+        assert_eq!(run(r#"Print("%d\n", 1 ? 7 : 9);"#), "7\n");
+        assert_eq!(run(r#"Print("%d\n", 0 ? 7 : 9);"#), "9\n");
+    }
+
+    #[test]
+    fn int_aliases() {
+        assert_eq!(run("I32i n = 4;\nPrint(\"%d\\n\", n);\n"), "4\n");
+    }
+
+    #[test]
+    fn class_method_this() {
+        let src = r#"
+class Point {
+  I64 x;
+  I64 y;
+  I64 Len2() {
+    return x * x + y * y;
+  }
+};
+Point p;
+p.x = 3;
+p.y = 4;
+Print("%d\n", p.Len2());
+"#;
+        assert_eq!(run(src), "25\n");
+    }
+
+    #[test]
+    fn compile_time_assert() {
+        assert_eq!(run("#assert 2==2;\n\"ok\\n\";\n"), "ok\n");
+        assert!(compile_source("#assert 1==0;\n", "t.HC").is_err());
+    }
+
+    #[test]
+    fn prelude_is_embedded() {
+        assert!(crate::include::embedded("Prelude.HC").is_some());
+        assert!(crate::include::embedded("Hash.HC").is_some());
+        let out = exec_source(
+            "#include \"Prelude.HC\"\nPrint(\"%d\\n\", Str2I64(\"42\"));\n",
+            "<eval>",
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(out, "42\n");
     }
 }

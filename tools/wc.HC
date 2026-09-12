@@ -1,11 +1,19 @@
+I64 n = 0;
+U8 *s;
 if (argc < 1) {
-  "usage: holyp tools/wc.HC -- file\n";
+  s = GetS;
+  while (s) {
+    n++;
+    s = GetS;
+  }
+  Print("%d\n", n);
 } else {
-  U8 *s = FileRead(argv[0]);
-  I64 n = 0, i = 0;
+  I64 i;
+  s = FileRead(argv[0]);
   if (!s)
     Print("cannot read %s\n", argv[0]);
   else {
+    i = 0;
     if (s[0])
       n = 1;
     while (s[i]) {

@@ -11,3 +11,25 @@ I64 DirLineCnt(U8 *listing)
   }
   return n;
 }
+
+I64 EnsureDir(U8 *path)
+{
+  if (IsDir(path))
+    return 0;
+  return MkDir(path);
+}
+
+I64 FileCopy(U8 *src, U8 *dst)
+{
+  return Copy(src, dst);
+}
+
+I64 FileMove(U8 *src, U8 *dst)
+{
+  return Move(src, dst);
+}
+
+I64 FileDel(U8 *path)
+{
+  return Del(path);
+}

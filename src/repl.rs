@@ -61,11 +61,17 @@ impl ReplSession {
                     to_run.push(Item::Stmt(Stmt::Var(run_decl)));
                 }
                 Item::Include { path, span } => {
-                    let Some(p) = crate::include::resolve_include(std::path::Path::new("."), &path)
+                    let Some(src) =
+                        crate::include::resolve_include(std::path::Path::new("."), &path)
                     else {
                         return Err(Error::at(span, format!("cannot #include \"{path}\"")));
                     };
-                    let inc = crate::load_program(&p)?;
+                    let inc = match src {
+                        crate::include::IncludeSrc::Path(p) => crate::load_program(&p)?,
+                        crate::include::IncludeSrc::Embedded { name, src } => {
+                            crate::parse_source(src, &format!("<prelude/{name}>"))?
+                        }
+                    };
                     for it in inc.items {
                         match it {
                             Item::Function(_) | Item::Class(_) => new_sticky.push(it),

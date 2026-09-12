@@ -50,6 +50,9 @@ pub enum TokenKind {
     Include,
     Define,
     Exe,
+    Assert,
+    HelpIndex,
+    HelpFile,
     NoWarn,
 
     Plus,

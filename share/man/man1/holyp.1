@@ -1,5 +1,5 @@
 .\" Man page for holyp
-.TH HOLYP 1 "September 2026" "holyp 1.6.0" "User Commands"
+.TH HOLYP 1 "September 2026" "holyp 1.10.0 Veronica" "User Commands"
 .SH NAME
 holyp \- HolyC bytecode virtual machine
 .SH SYNOPSIS
@@ -95,6 +95,22 @@ The last expression value is stored in
 .B ans
 and printed. Functions and globals persist for the session.
 .SH FILES
+The HolyC prelude is embedded in the
+.B holyp
+binary, so
+#include "Prelude.HC"
+works after
+.B cargo install
+without a source tree. Extra search paths:
+.I HOLYP_PATH
+,
+.I $XDG_DATA_HOME/holyp
+,
+.I ~/.local/share/holyp
+,
+.I /usr/share/holyp
+\&.
+.P
 .I share/completions/
 shell completion scripts.
 .I share/logo.png

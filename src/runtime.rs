@@ -49,6 +49,11 @@ pub fn register_natives(vm: &mut Vm) {
         ("Dir", Dir),
         ("IsDir", IsDir),
         ("MkDir", MkDir),
+        ("Del", Del),
+        ("Copy", Copy),
+        ("Move", Move),
+        ("RmDir", RmDir),
+        ("FileSize", FileSize),
     ] {
         vm.globals.insert(name.to_string(), Value::Native(id));
     }
@@ -275,17 +280,10 @@ pub fn dispatch(vm: &mut Vm, id: NativeId, args: &[Value]) -> Result<Value> {
         },
         NativeId::Dir => {
             let path = vm.stringify(arg(args, 0)?);
-            match std::fs::read_dir(&path) {
-                Ok(rd) => {
-                    let mut names: Vec<String> = rd
-                        .flatten()
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .filter(|n| n != "." && n != "..")
-                        .collect();
-                    names.sort();
-                    Ok(vm.intern_str(&names.join("\n")))
-                }
-                Err(_) => Ok(Value::Nil),
+            let recurse = args.get(1).is_some_and(|v| v.is_truthy());
+            match dir_listing(&path, recurse) {
+                Some(s) => Ok(vm.intern_str(&s)),
+                None => Ok(Value::Nil),
             }
         }
         NativeId::IsDir => {
@@ -296,6 +294,43 @@ pub fn dispatch(vm: &mut Vm, id: NativeId, args: &[Value]) -> Result<Value> {
             let path = vm.stringify(arg(args, 0)?);
             match std::fs::create_dir(&path) {
                 Ok(()) => Ok(Value::I64(0)),
+                Err(_) => Ok(Value::I64(-1)),
+            }
+        }
+        NativeId::Del => {
+            let path = vm.stringify(arg(args, 0)?);
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(Value::I64(0)),
+                Err(_) => Ok(Value::I64(-1)),
+            }
+        }
+        NativeId::Copy => {
+            let src = vm.stringify(arg(args, 0)?);
+            let dst = vm.stringify(arg(args, 1)?);
+            match std::fs::copy(&src, &dst) {
+                Ok(n) => Ok(Value::I64(n as i64)),
+                Err(_) => Ok(Value::I64(-1)),
+            }
+        }
+        NativeId::Move => {
+            let src = vm.stringify(arg(args, 0)?);
+            let dst = vm.stringify(arg(args, 1)?);
+            match std::fs::rename(&src, &dst) {
+                Ok(()) => Ok(Value::I64(0)),
+                Err(_) => Ok(Value::I64(-1)),
+            }
+        }
+        NativeId::RmDir => {
+            let path = vm.stringify(arg(args, 0)?);
+            match std::fs::remove_dir(&path) {
+                Ok(()) => Ok(Value::I64(0)),
+                Err(_) => Ok(Value::I64(-1)),
+            }
+        }
+        NativeId::FileSize => {
+            let path = vm.stringify(arg(args, 0)?);
+            match std::fs::metadata(&path) {
+                Ok(m) => Ok(Value::I64(m.len() as i64)),
                 Err(_) => Ok(Value::I64(-1)),
             }
         }
@@ -394,5 +429,88 @@ fn pad(s: &str, width: usize, left: bool, zero: bool) -> String {
         format!("{s}{extra}")
     } else {
         format!("{extra}{s}")
+    }
+}
+
+fn has_glob(s: &str) -> bool {
+    s.contains('*') || s.contains('?')
+}
+
+fn glob_match(pat: &str, name: &str) -> bool {
+    glob_match_bytes(pat.as_bytes(), name.as_bytes())
+}
+
+fn glob_match_bytes(pat: &[u8], name: &[u8]) -> bool {
+    match (pat.first(), name.first()) {
+        (Some(b'*'), _) => {
+            glob_match_bytes(&pat[1..], name)
+                || (!name.is_empty() && glob_match_bytes(pat, &name[1..]))
+        }
+        (Some(b'?'), Some(_)) => glob_match_bytes(&pat[1..], &name[1..]),
+        (Some(a), Some(b)) if a == b => glob_match_bytes(&pat[1..], &name[1..]),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn dir_listing(path: &str, recurse: bool) -> Option<String> {
+    let p = std::path::Path::new(path);
+    let (root, pat): (std::path::PathBuf, Option<String>) = if has_glob(path) {
+        let parent = p
+            .parent()
+            .filter(|x| !x.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let pat = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "*".into());
+        (parent.to_path_buf(), Some(pat))
+    } else {
+        (p.to_path_buf(), None)
+    };
+    if !root.is_dir() {
+        return None;
+    }
+    let mut names = Vec::new();
+    collect_dir(&root, recurse, pat.as_deref(), "", &mut names);
+    names.sort();
+    Some(names.join("\n"))
+}
+
+fn collect_dir(
+    dir: &std::path::Path,
+    recurse: bool,
+    pat: Option<&str>,
+    prefix: &str,
+    out: &mut Vec<String>,
+) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name == "." || name == ".." {
+            continue;
+        }
+        let rel = if prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let is_dir = ent.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir && recurse {
+            collect_dir(&ent.path(), true, pat, &rel, out);
+        }
+        if is_dir && recurse {
+            continue;
+        }
+        if let Some(p) = pat {
+            let leaf = if recurse { &name } else { &rel };
+            if glob_match(p, leaf) {
+                out.push(rel);
+            }
+        } else if !is_dir || !recurse {
+            out.push(rel);
+        }
     }
 }

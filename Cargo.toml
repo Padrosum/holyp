@@ -1,8 +1,8 @@
 [package]
 name = "holyp"
-version = "1.6.0"
+version = "1.10.0"
 edition = "2024"
-description = "HolyC bytecode VM for GNU/Linux"
+description = "HolyC bytecode VM for GNU/Linux (Veronica)"
 license = "GPL-3.0-or-later"
 rust-version = "1.85"
 repository = "https://github.com/Padrosum/holyp"

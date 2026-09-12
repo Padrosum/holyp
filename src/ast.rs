@@ -141,6 +141,7 @@ pub struct Param {
 pub struct ClassDecl {
     pub name: String,
     pub fields: Vec<Field>,
+    pub methods: Vec<FnDecl>,
     pub is_union: bool,
     pub span: Span,
 }
@@ -198,6 +199,10 @@ pub enum Stmt {
     Throw(Option<Expr>),
     Function(FnDecl),
     Empty,
+    Assert {
+        expr: Expr,
+        span: Span,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -289,6 +294,12 @@ pub enum Expr {
         expr: Box<Expr>,
         span: Span,
     },
+    Ternary {
+        cond: Box<Expr>,
+        then_e: Box<Expr>,
+        else_e: Box<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -311,7 +322,8 @@ impl Expr {
             | Expr::SizeofExpr(_, s)
             | Expr::Offset { span: s, .. }
             | Expr::LastClass(s)
-            | Expr::Cast { span: s, .. } => s.clone(),
+            | Expr::Cast { span: s, .. }
+            | Expr::Ternary { span: s, .. } => s.clone(),
         }
     }
 }

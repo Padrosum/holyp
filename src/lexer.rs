@@ -133,6 +133,15 @@ impl<'a> Lexer<'a> {
                             Ok(Token::new(TokenKind::Define, span))
                         }
                         TokenKind::Ident(s) if s == "exe" => Ok(Token::new(TokenKind::Exe, span)),
+                        TokenKind::Ident(s) if s == "assert" => {
+                            Ok(Token::new(TokenKind::Assert, span))
+                        }
+                        TokenKind::Ident(s) if s == "help_index" => {
+                            Ok(Token::new(TokenKind::HelpIndex, span))
+                        }
+                        TokenKind::Ident(s) if s == "help_file" => {
+                            Ok(Token::new(TokenKind::HelpFile, span))
+                        }
                         other => {
                             // Put back as Hash then ident is awkward; treat unknown as hash+ident
                             // We already consumed the ident. Surface as Include-like error later.

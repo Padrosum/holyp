@@ -27,3 +27,14 @@ jobs:
         run: cargo run -- test compat
       - name: tools
         run: cargo run -- test tools
+
+  install:
+    name: cargo-install prelude
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: install and include prelude
+        run: |
+          cargo install --path . --root "${{ runner.temp }}/holyp-prefix"
+          "${{ runner.temp }}/holyp-prefix/bin/holyp" -e '#include "Prelude.HC" Print("ok\n");'

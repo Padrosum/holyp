@@ -34,6 +34,9 @@ fn dump_item(out: &mut String, item: &Item, depth: usize) {
                 pad(out, depth + 1);
                 out.push_str(&format!("{} {}\n", f.ty, f.name));
             }
+            for m in &c.methods {
+                dump_item(out, &Item::Function(m.clone()), depth + 1);
+            }
         }
         Item::Function(f) => {
             pad(out, depth);
@@ -206,6 +209,10 @@ fn dump_stmt(out: &mut String, stmt: &Stmt, depth: usize) {
                 }
             }
         }
+        Stmt::Assert { expr, .. } => {
+            pad(out, depth);
+            out.push_str(&format!("assert {}\n", dump_expr(expr)));
+        }
     }
 }
 
@@ -297,6 +304,17 @@ fn dump_expr(expr: &Expr) -> String {
         Expr::SizeofExpr(e, _) => format!("sizeof({})", dump_expr(e)),
         Expr::Offset { class, member, .. } => format!("offset({class}.{member})"),
         Expr::Cast { ty, expr, .. } => format!("({ty}){}", dump_expr(expr)),
+        Expr::Ternary {
+            cond,
+            then_e,
+            else_e,
+            ..
+        } => format!(
+            "({} ? {} : {})",
+            dump_expr(cond),
+            dump_expr(then_e),
+            dump_expr(else_e)
+        ),
     }
 }
 

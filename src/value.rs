@@ -82,6 +82,11 @@ pub enum NativeId {
     Dir,
     IsDir,
     MkDir,
+    Del,
+    Copy,
+    Move,
+    RmDir,
+    FileSize,
 }
 
 #[derive(Clone, Debug)]

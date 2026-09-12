@@ -53,6 +53,8 @@ pub struct Compiler {
     local_names: Vec<String>,
     fn_name: String,
     parent_slots: Vec<ParentSlot>,
+    class_methods: HashMap<String, HashMap<String, String>>,
+    this_class: Option<String>,
 }
 
 pub struct Compiled {
@@ -98,6 +100,8 @@ impl Compiler {
             local_names: Vec::new(),
             fn_name: "<script>".into(),
             parent_slots: Vec::new(),
+            class_methods: HashMap::new(),
+            this_class: None,
         }
     }
 
@@ -109,6 +113,25 @@ impl Compiler {
                 Item::Class(cl) => {
                     let layout = layout::layout_from_decl(cl, &c.layouts);
                     c.layouts.insert(cl.name.clone(), layout);
+                    let mut mm = HashMap::new();
+                    for m in &cl.methods {
+                        let short = m.name.rsplit('.').next().unwrap_or(&m.name).to_string();
+                        mm.insert(short, m.name.clone());
+                        if m.body.is_some() || !c.functions.contains_key(&m.name) {
+                            c.functions.insert(
+                                m.name.clone(),
+                                FnInfo {
+                                    arity: m.params.len() as u8,
+                                    variadic: m.variadic,
+                                    defaults: m.params.iter().map(|p| p.default.clone()).collect(),
+                                },
+                            );
+                        }
+                        if m.body.is_some() {
+                            c.defined_fns.insert(m.name.clone());
+                        }
+                    }
+                    c.class_methods.insert(cl.name.clone(), mm);
                 }
                 Item::Function(f) => {
                     if f.body.is_some() || !c.functions.contains_key(&f.name) {
@@ -143,22 +166,47 @@ impl Compiler {
             .or_insert(Ty::Ptr(Box::new(Ty::Ptr(Box::new(Ty::U8)))));
 
         for item in &program.items {
-            if let Item::Function(f) = item
-                && f.body.is_some()
-            {
-                let (compiled, nested) = compile_function(
-                    f,
-                    &c.functions,
-                    &c.natives,
-                    &c.defined_fns,
-                    &c.layouts,
-                    &c.global_slots,
-                    &c.global_types,
-                    Vec::new(),
-                    None,
-                )?;
-                c.compiled_fns.insert(f.name.clone(), compiled);
-                c.compiled_fns.extend(nested);
+            match item {
+                Item::Function(f) if f.body.is_some() => {
+                    let (compiled, nested) = compile_function(
+                        f,
+                        &c.functions,
+                        &c.natives,
+                        &c.defined_fns,
+                        &c.layouts,
+                        &c.global_slots,
+                        &c.global_types,
+                        Vec::new(),
+                        None,
+                        c.class_methods.clone(),
+                        None,
+                    )?;
+                    c.compiled_fns.insert(f.name.clone(), compiled);
+                    c.compiled_fns.extend(nested);
+                }
+                Item::Class(cl) => {
+                    for m in &cl.methods {
+                        if m.body.is_none() {
+                            continue;
+                        }
+                        let (compiled, nested) = compile_function(
+                            m,
+                            &c.functions,
+                            &c.natives,
+                            &c.defined_fns,
+                            &c.layouts,
+                            &c.global_slots,
+                            &c.global_types,
+                            Vec::new(),
+                            None,
+                            c.class_methods.clone(),
+                            Some(cl.name.clone()),
+                        )?;
+                        c.compiled_fns.insert(m.name.clone(), compiled);
+                        c.compiled_fns.extend(nested);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -343,6 +391,8 @@ impl Compiler {
             &self.global_types,
             parent_slots,
             Some(self.fn_name.clone()),
+            self.class_methods.clone(),
+            self.this_class.clone(),
         )?;
         self.compiled_fns.insert(f.name.clone(), compiled);
         self.compiled_fns.extend(nested);
@@ -439,6 +489,7 @@ impl Compiler {
             Stmt::Try { body, catch_b } => self.compile_try(body, catch_b),
             Stmt::Throw(e) => self.compile_throw(e.as_ref()),
             Stmt::Function(f) => self.compile_nested_fn(f),
+            Stmt::Assert { expr, span } => self.compile_assert(expr, span),
         }
     }
 
@@ -489,6 +540,44 @@ impl Compiler {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn compile_assert(&mut self, expr: &Expr, span: &Span) -> Result<()> {
+        if let Some(v) = const_i64(expr) {
+            if v == 0 {
+                return Err(Error::at(span.clone(), "#assert failed"));
+            }
+            return Ok(());
+        }
+        self.compile_expr(expr, false)?;
+        let ok = self.chunk.len();
+        self.emit(Op::JumpIfTrue(0xFFFF), span.clone());
+        self.emit(Op::Pop, span.clone());
+        self.compile_throw(Some(&Expr::Int(b'A' as i64, span.clone())))?;
+        self.chunk.patch_jump(ok, self.chunk.len());
+        self.emit(Op::Pop, span.clone());
+        Ok(())
+    }
+
+    fn compile_ternary(
+        &mut self,
+        cond: &Expr,
+        then_e: &Expr,
+        else_e: &Expr,
+        span: &Span,
+    ) -> Result<()> {
+        self.compile_expr(cond, false)?;
+        let else_j = self.chunk.len();
+        self.emit(Op::JumpIfFalse(0xFFFF), span.clone());
+        self.emit(Op::Pop, span.clone());
+        self.compile_expr(then_e, false)?;
+        let end_j = self.chunk.len();
+        self.emit(Op::Jump(0xFFFF), span.clone());
+        self.chunk.patch_jump(else_j, self.chunk.len());
+        self.emit(Op::Pop, span.clone());
+        self.compile_expr(else_e, false)?;
+        self.chunk.patch_jump(end_j, self.chunk.len());
         Ok(())
     }
 
@@ -900,6 +989,9 @@ impl Compiler {
                     );
                     return Ok(());
                 }
+                if let Some(mangled) = self.lookup_method(base, name) {
+                    return self.compile_method_call(base, &mangled, &[], span);
+                }
                 let ty = self.compile_field_addr(base, name, span)?;
                 let overlay_only =
                     layout::overlay(name).is_some() && self.class_member_ty(base, name).is_none();
@@ -950,6 +1042,12 @@ impl Compiler {
                 self.emit_const(Value::Str(name.into()), span.clone());
                 Ok(())
             }
+            Expr::Ternary {
+                cond,
+                then_e,
+                else_e,
+                span,
+            } => self.compile_ternary(cond, then_e, else_e, span),
         }
     }
 
@@ -976,6 +1074,9 @@ impl Compiler {
         if let Some((depth, slot, _)) = self.resolve_upvalue(name) {
             self.emit(Op::GetUpvalue { depth, slot }, span.clone());
             return Ok(());
+        }
+        if self.this_field_ty(name).is_some() {
+            return self.compile_this_field(name, span, true);
         }
         match name {
             "except_ch" => {
@@ -1270,6 +1371,11 @@ impl Compiler {
     }
 
     fn compile_call(&mut self, callee: &Expr, args: &[Option<Expr>], span: &Span) -> Result<()> {
+        if let Expr::Field { base, name, .. } = callee
+            && let Some(mangled) = self.lookup_method(base, name)
+        {
+            return self.compile_method_call(base, &mangled, args, span);
+        }
         if let Expr::Ident(name, _) = callee {
             let through_ptr = self.resolve_local(name).is_some()
                 || (self.global_slots.contains_key(name) && !self.functions.contains_key(name));
@@ -1377,6 +1483,72 @@ impl Compiler {
         }
     }
 
+    fn lookup_method(&self, base: &Expr, name: &str) -> Option<String> {
+        let class = class_name_of(&self.expr_ty(base))?;
+        self.class_methods.get(&class)?.get(name).cloned()
+    }
+
+    fn compile_method_call(
+        &mut self,
+        base: &Expr,
+        mangled: &str,
+        args: &[Option<Expr>],
+        span: &Span,
+    ) -> Result<()> {
+        match self.expr_ty(base) {
+            Ty::Ptr(_) => self.compile_expr(base, false)?,
+            _ => {
+                self.compile_lvalue(base)?;
+            }
+        }
+        self.last_class = class_name_of(&self.expr_ty(base));
+        let info = self.functions.get(mangled).cloned();
+        if let Some(info) = info {
+            let user_arity = info.arity.saturating_sub(1) as usize;
+            let mut passed: Vec<Option<&Expr>> = args.iter().map(|a| a.as_ref()).collect();
+            while passed.len() < user_arity {
+                passed.push(None);
+            }
+            for i in 0..user_arity {
+                let di = i + 1;
+                if let Some(Some(e)) = passed.get(i) {
+                    self.compile_expr(e, false)?;
+                    self.last_class = Some(ty_lastclass_name(&self.expr_ty(e)));
+                } else if let Some(Some(d)) = info.defaults.get(di) {
+                    self.compile_expr(d, false)?;
+                    if !matches!(d, Expr::LastClass(_)) {
+                        self.last_class = Some(ty_lastclass_name(&self.expr_ty(d)));
+                    }
+                } else if i >= args.len() {
+                    return Err(Error::at(
+                        span.clone(),
+                        format!("too few arguments in call to {mangled}"),
+                    ));
+                } else {
+                    self.emit(Op::Nil, span.clone());
+                }
+            }
+            let mut extra = 0u8;
+            for e in passed.iter().skip(user_arity).flatten() {
+                self.compile_expr(e, false)?;
+                extra += 1;
+            }
+            let argc = info.arity.saturating_add(extra);
+            let i = self.chunk.add_const(Value::Str(mangled.to_string().into()));
+            self.emit(Op::CallName { name: i, argc }, span.clone());
+            Ok(())
+        } else {
+            let mut n = 1u8;
+            for e in args.iter().flatten() {
+                self.compile_expr(e, false)?;
+                n += 1;
+            }
+            let i = self.chunk.add_const(Value::Str(mangled.to_string().into()));
+            self.emit(Op::CallName { name: i, argc: n }, span.clone());
+            Ok(())
+        }
+    }
+
     fn patch_gotos(&mut self) -> Result<()> {
         for (name, at, span) in std::mem::take(&mut self.pending_gotos) {
             let Some(&ip) = self.labels.get(&name) else {
@@ -1415,6 +1587,12 @@ impl Compiler {
         }
         if let Some((depth, slot, ty)) = self.resolve_upvalue(name) {
             self.emit(Op::AddrUpvalue { depth, slot }, span.clone());
+            return Ok(ty);
+        }
+        if let Some(ty) = self.this_field_ty(name) {
+            let class = self.this_class.clone().unwrap();
+            self.compile_this_ptr(span)?;
+            self.apply_field(&Ty::Class(class), name, span)?;
             return Ok(ty);
         }
         if self.global_slots.contains_key(name) {
@@ -1529,6 +1707,9 @@ impl Compiler {
                 if let Some((_, _, ty)) = self.resolve_upvalue(name) {
                     return ty;
                 }
+                if let Some(ty) = self.this_field_ty(name) {
+                    return ty;
+                }
                 self.global_types.get(name).cloned().unwrap_or(Ty::I64)
             }
             Expr::Unary {
@@ -1569,6 +1750,14 @@ impl Compiler {
             }
             Expr::Assign { value, .. } => self.expr_ty(value),
             Expr::Cast { ty, .. } => ty.clone(),
+            Expr::Ternary { then_e, else_e, .. } => {
+                let t = self.expr_ty(then_e);
+                if matches!(t, Ty::F64) {
+                    t
+                } else {
+                    self.expr_ty(else_e)
+                }
+            }
             _ => Ty::I64,
         }
     }
@@ -1582,6 +1771,36 @@ impl Compiler {
             return None;
         };
         layout::find_field(self.layouts.get(&n)?, name).map(|f| f.ty.clone())
+    }
+
+    fn this_field_ty(&self, name: &str) -> Option<Ty> {
+        let class = self.this_class.as_ref()?;
+        layout::find_field(self.layouts.get(class)?, name).map(|f| f.ty.clone())
+    }
+
+    fn compile_this_ptr(&mut self, span: &Span) -> Result<()> {
+        if let Some(slot) = self.resolve_local("this") {
+            self.emit(Op::GetLocal(slot), span.clone());
+            return Ok(());
+        }
+        if let Some((depth, slot, _)) = self.resolve_upvalue("this") {
+            self.emit(Op::GetUpvalue { depth, slot }, span.clone());
+            return Ok(());
+        }
+        Err(Error::at(span.clone(), "undefined `this`"))
+    }
+
+    fn compile_this_field(&mut self, name: &str, span: &Span, load: bool) -> Result<()> {
+        let class = self
+            .this_class
+            .clone()
+            .ok_or_else(|| Error::at(span.clone(), format!("no field `{name}`")))?;
+        self.compile_this_ptr(span)?;
+        let ty = self.apply_field(&Ty::Class(class), name, span)?;
+        if load && !ty.is_aggregate() {
+            self.emit(Op::Load, span.clone());
+        }
+        Ok(())
     }
 }
 
@@ -1635,6 +1854,8 @@ fn compile_function(
     global_types: &HashMap<String, Ty>,
     parent_slots: Vec<ParentSlot>,
     enclosing: Option<String>,
+    class_methods: HashMap<String, HashMap<String, String>>,
+    this_class: Option<String>,
 ) -> Result<(Rc<Function>, HashMap<String, Rc<Function>>)> {
     let Some(body) = &f.body else {
         return Err(Error::at(f.span.clone(), "function has no body"));
@@ -1648,6 +1869,8 @@ fn compile_function(
     c.global_types = global_types.clone();
     c.fn_name = f.name.clone();
     c.parent_slots = parent_slots;
+    c.class_methods = class_methods;
+    c.this_class = this_class;
     c.scope_depth = 1;
     for p in &f.params {
         c.add_local(p.name.clone(), p.ty.clone());
@@ -1718,8 +1941,81 @@ pub fn native_sigs() -> Vec<(&'static str, u8, bool)> {
         ("StreamPrint", 1, true),
         ("GetChar", 0, false),
         ("GetS", 0, false),
-        ("Dir", 1, false),
+        ("Dir", 1, true),
         ("IsDir", 1, false),
         ("MkDir", 1, false),
+        ("Del", 1, false),
+        ("Copy", 2, false),
+        ("Move", 2, false),
+        ("RmDir", 1, false),
+        ("FileSize", 1, false),
     ]
+}
+
+fn class_name_of(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Class(n) => Some(n.clone()),
+        Ty::Ptr(inner) => match inner.as_ref() {
+            Ty::Class(n) => Some(n.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn const_i64(expr: &Expr) -> Option<i64> {
+    match expr {
+        Expr::Int(n, _) | Expr::Char(n, _) => Some(*n),
+        Expr::Bool(b, _) => Some(i64::from(*b)),
+        Expr::Unary {
+            op: UnOp::Not,
+            expr,
+            ..
+        } => Some(i64::from(const_i64(expr)? == 0)),
+        Expr::Unary {
+            op: UnOp::Neg,
+            expr,
+            ..
+        } => Some(-const_i64(expr)?),
+        Expr::Binary {
+            op, left, right, ..
+        } => {
+            let a = const_i64(left)?;
+            let b = const_i64(right)?;
+            Some(match op {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Sub => a.wrapping_sub(b),
+                BinOp::Mul => a.wrapping_mul(b),
+                BinOp::Div if b != 0 => a / b,
+                BinOp::Mod if b != 0 => a % b,
+                BinOp::Eq => i64::from(a == b),
+                BinOp::Ne => i64::from(a != b),
+                BinOp::Lt => i64::from(a < b),
+                BinOp::Le => i64::from(a <= b),
+                BinOp::Gt => i64::from(a > b),
+                BinOp::Ge => i64::from(a >= b),
+                BinOp::And => i64::from(a != 0 && b != 0),
+                BinOp::Or => i64::from(a != 0 || b != 0),
+                BinOp::BitAnd => a & b,
+                BinOp::BitOr => a | b,
+                BinOp::BitXor => a ^ b,
+                BinOp::Shl => a.wrapping_shl(b as u32),
+                BinOp::Shr => a.wrapping_shr(b as u32),
+                _ => return None,
+            })
+        }
+        Expr::Ternary {
+            cond,
+            then_e,
+            else_e,
+            ..
+        } => {
+            if const_i64(cond)? != 0 {
+                const_i64(then_e)
+            } else {
+                const_i64(else_e)
+            }
+        }
+        _ => None,
+    }
 }

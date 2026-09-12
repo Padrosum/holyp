@@ -57,3 +57,33 @@ I64 StrScanI64(U8 *s, I64 *out)
     i++;
   return i;
 }
+
+U8 *StrLastOcc(U8 *s, I64 ch)
+{
+  I64 i, last = -1;
+  if (!s)
+    return NULL;
+  for (i = 0; s[i]; i++) {
+    if (s[i] == ch)
+      last = i;
+  }
+  if (last < 0)
+    return NULL;
+  return s + last;
+}
+
+U8 *StrNCpy(U8 *dst, U8 *src, I64 n)
+{
+  I64 i;
+  if (!dst || !src || n <= 0)
+    return dst;
+  for (i = 0; i < n; i++) {
+    dst[i] = src[i];
+    if (!src[i]) {
+      for (; i < n; i++)
+        dst[i] = 0;
+      return dst;
+    }
+  }
+  return dst;
+}
