@@ -33,7 +33,7 @@ This is **not** a TempleOS emulator and **not** a QEMU wrapper. It is a language
 
 ## Status
 
-**v1.10 Veronica** — HolyC subset with class methods, `?:`, `#assert`, host files (`Del` / `Copy` / `Move` / glob), growing `HashTable`, and a prelude that ships inside the binary. Source of the README subset is stable across 1.x; bytecode is not frozen.
+**v1.10.0 Veronica** (`v1.10.0`) — HolyC subset with class methods, `?:`, `#assert`, host files (`Del` / `Copy` / `Move` / glob), growing `HashTable`, and a prelude that ships inside the binary. `compat/` has 22 files. CI also `cargo install`s the crate and runs `#include "Prelude.HC"`. Source of the README subset is stable across 1.x; bytecode is not frozen.
 
 | | |
 |---|---|
@@ -49,6 +49,7 @@ Needs a recent Rust toolchain ([rustup](https://rustup.rs/) or your distro’s `
 ```bash
 git clone https://github.com/Padrosum/holyp.git
 cd holyp
+git checkout v1.10.0   # optional; main is the same drop
 cargo install --path .
 ```
 
@@ -64,7 +65,13 @@ or install into a directory you already use:
 cargo install --path . --root ~/.local
 ```
 
-Arch: a [`PKGBUILD`](PKGBUILD) is in the repo (`makepkg -si` from the `v1.10.0` tag). crates.io: `cargo install holyp` once the crate is published. Until then, `cargo install --path .` is the install.
+After install, this must work from any directory (prelude is **inside** the binary):
+
+```bash
+holyp -e '#include "Prelude.HC" Print("ok\n");'
+```
+
+Arch: [`PKGBUILD`](PKGBUILD) in the repo, source is the `v1.10.0` GitHub tarball (`makepkg -si`). crates.io is **not** published yet — `cargo install holyp` without `--path` will fail until a token exists.
 
 Or run without installing:
 
@@ -235,7 +242,7 @@ HolyC has no `continue`; use `goto`.
 | `src/lexer.rs` | Tokenizer |
 | `src/parser.rs` | Recursive-descent parser, HolyC precedence |
 | `src/compiler.rs` | AST → bytecode, scopes, jumps |
-| `src/include.rs` | `#include` search path |
+| `src/include.rs` | `#include` search path **and** embedded prelude |
 | `src/layout.rs` | `class` / `union` size and field offsets |
 | `src/memory.rs` | Packed pointers, heap blocks, typed load/store |
 | `src/vm.rs` | Stack interpreter, frames, natives |
@@ -245,7 +252,7 @@ HolyC has no `continue`; use `goto`.
 | `src/dump.rs` | AST printer, annotated bytecode |
 | `src/testrun.rs` | `holyp test` runner |
 
-`cargo test` covers lexer cases, end-to-end programs, and the [`compat/`](compat/) suite.
+`cargo test` covers lexer cases, end-to-end programs (50 lib tests), and the 22-file [`compat/`](compat/) suite. CI also runs `holyp test tools` and a `cargo install --path .` smoke test.
 
 ## Released
 
@@ -283,13 +290,13 @@ Nested functions; `#exe {}` + `StreamPrint`; script `argc`/`argv` and stdin; `Di
 
 ### v1.10 — Veronica
 
-Named drop of 1.7–1.10. Prelude **embedded** in the binary so `cargo install` is enough. Host files: `Del` / `Copy` / `Move` / `RmDir` / `FileSize`, `Dir` globs. Leftover HolyC: `?:`, `I8i`…`U64i`, `#assert`, `#help_*` ignored, class methods with `this`. `HashTable` grows; `HashRem`. `tools/wc.HC` and `tools/cat.HC` read stdin when they have no args. `for (; i < n; i++)` parses.
+Named drop of the old 1.7–1.10 line, tagged **`v1.10.0`**. Prelude **embedded** in the binary so `cargo install --path .` is enough. Host files: `Del` / `Copy` / `Move` / `RmDir` / `FileSize`, `Dir` globs. Leftover HolyC: `?:`, `I8i`…`U64i`, `#assert`, `#help_*` ignored, class methods with `this`. `HashTable` grows; `HashRem`. `tools/wc.HC` and `tools/cat.HC` read stdin when they have no args. `for (; i < n; i++)` parses. CI install job; PKGBUILD on the tag.
 
 ## Roadmap
 
 The goal is a **faithful HolyC language VM on Linux**, not a reimplementation of TempleOS.
 
-**Veronica (1.10) is shipped** (see [`ROADMAP.md`](ROADMAP.md)). Next is maintenance: crates.io/AUR if tokens exist, more `compat/`, not graphics. DolDoc, inline asm, and AOT ELF stay a different project.
+**Veronica is the current release** ([`ROADMAP.md`](ROADMAP.md)). What is left is packaging: crates.io and AUR are not live yet. More `compat/` if a source file needs it. Graphics, DolDoc, inline asm, and AOT ELF stay a different project.
 
 ## Related work
 
@@ -321,7 +328,7 @@ Bu bir TempleOS öykünücüsü veya QEMU sarmalayıcısı **değildir**. Dil VM
 
 ### Durum
 
-**v1.10 Veronica** — class metodları, `?:`, `#assert`, host dosyaları, büyüyen `HashTable`, ikiliye gömülü prelude. README’deki alt kümenin kaynağı 1.x boyunca kararlıdır; bayt kodu dondurulmaz.
+**v1.10.0 Veronica** (`v1.10.0`) — class metodları, `?:`, `#assert`, host dosyaları, büyüyen `HashTable`, ikiliye gömülü prelude. `compat/` 22 dosya. CI `cargo install` + `#include "Prelude.HC"` duman testi. README’deki alt kümenin kaynağı 1.x boyunca kararlıdır; bayt kodu dondurulmaz.
 
 | | |
 |---|---|
@@ -337,10 +344,19 @@ Güncel bir Rust araç zinciri gerekir ([rustup](https://rustup.rs/) veya dağı
 ```bash
 git clone https://github.com/Padrosum/holyp.git
 cd holyp
+git checkout v1.10.0   # isteğe bağlı; main aynı drop
 cargo install --path .
 ```
 
-`cargo install` ikiliyi `~/.cargo/bin` altına koyar. Dağıtım `cargo` (rustup yok) bunu `PATH`’e eklemeyebilir: `export PATH="$HOME/.cargo/bin:$PATH"` veya `cargo install --path . --root ~/.local`. Arch: [`PKGBUILD`](PKGBUILD).
+`cargo install` ikiliyi `~/.cargo/bin` altına koyar. Dağıtım `cargo` (rustup yok) bunu `PATH`’e eklemeyebilir: `export PATH="$HOME/.cargo/bin:$PATH"` veya `cargo install --path . --root ~/.local`.
+
+Kurulumdan sonra herhangi bir dizinden:
+
+```bash
+holyp -e '#include "Prelude.HC" Print("ok\n");'
+```
+
+Arch: [`PKGBUILD`](PKGBUILD), kaynak `v1.10.0` tarball. crates.io **henüz yok** — `--path` olmadan `cargo install holyp` çalışmaz.
 
 Kurmadan çalıştırmak:
 
@@ -374,17 +390,17 @@ Hatalar kaynak satırını ve sütundaki imleci basar. `holyp test` baştaki `//
 
 TempleOS HolyC belirtiminin uygulanan parçaları İngilizce bölümdeki listede. Özet:
 
-- Türler, üst düzey yürütme, fonksiyonlar, varsayılan ve değişken argümanlar (`argc` / `argv`)
-- Print şekeri, zincir karşılaştırmalar, `if` / `while` / `for` / `switch` / `goto`
-- `try` / `catch` / `throw`, `class` / `union`, işaretçiler, yığın bellek
-- `#include` arama yolu ve host ABI (`FileRead`, `Now`, …)
-- Prelude: `StrICmp`, `CQue`, `HashTable`
+- Türler (`I8i`…`U64i` dahil), üst düzey yürütme, fonksiyonlar, varsayılan ve değişken argümanlar
+- Print şekeri, `?:`, zincir karşılaştırmalar, `if` / `while` / `for` / `switch` / `goto`
+- `try` / `catch` / `throw`, `class` / `union` **ve üye fonksiyonlar** (`this`), işaretçiler, yığın bellek
+- Gömülü prelude ile `#include`; host ABI (`FileRead`, `Del` / `Copy` / `Dir` glob, `Now`, …)
+- Prelude: `StrICmp`, `CQue`, büyüyen `HashTable` + `HashRem`
 
-Henüz yok: satır içi asm, DolDoc, grafik, `#define`. HolyC’de `continue` yoktur; `goto` kullanın. Class metodları, `?:`, gömülü prelude ve büyüyen hash **Veronica (1.10)** ile geldi.
+Henüz yok: satır içi asm, DolDoc, grafik, `#define`. HolyC’de `continue` yoktur; `goto` kullanın.
 
 ### Yol haritası
 
-Amaç Linux’ta **sadık bir HolyC dil VM’i**; TempleOS’un yeniden yazımı değil. **Veronica (1.10) teslim edildi** ([`ROADMAP.md`](ROADMAP.md)). Grafik, DolDoc, satır içi asm ve AOT ELF ayrı proje.
+Amaç Linux’ta **sadık bir HolyC dil VM’i**; TempleOS’un yeniden yazımı değil. **Veronica güncel sürümdür** ([`ROADMAP.md`](ROADMAP.md)). Kalan iş paketleme: crates.io ve AUR henüz canlı değil. Grafik, DolDoc, satır içi asm ve AOT ELF ayrı proje.
 
 ### Lisans
 
