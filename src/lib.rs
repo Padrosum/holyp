@@ -32,6 +32,10 @@ use parser::Parser;
 use token::{Token, TokenKind};
 
 pub fn parse_source(src: &str, file: &str) -> Result<ast::Program> {
+    parse_source_with(src, file, Vec::new())
+}
+
+pub(crate) fn parse_source_with(src: &str, file: &str, types: Vec<String>) -> Result<ast::Program> {
     let tokens = Lexer::new(src, file)
         .tokenize()
         .map_err(|e| e.with_source(src))?;
@@ -39,7 +43,10 @@ pub fn parse_source(src: &str, file: &str) -> Result<ast::Program> {
     let parent = Path::new(file).parent().unwrap_or_else(|| Path::new("."));
     let mut tokens = splice_includes(tokens, parent, &mut seen).map_err(|e| e.with_source(src))?;
     finish_tokens(&mut tokens, file);
-    Parser::new(tokens).parse().map_err(|e| e.with_source(src))
+    Parser::new(tokens)
+        .with_types(types)
+        .parse()
+        .map_err(|e| e.with_source(src))
 }
 
 pub fn load_program(path: &Path) -> Result<ast::Program> {
