@@ -508,6 +508,39 @@ Print("%d %d\n", x, *p);
     }
 
     #[test]
+    fn pointer_arrays_keep_their_type() {
+        let src = r#"
+class P { I64 x; U8 *name; };
+U8 *g[2];
+g[0] = "elma"; g[1] = "armut";
+"%s %s %d %c\n", g[0], g[1], StrCmp(g[0], "elma"), g[1][2];
+U0 F() {
+  U8 *a[3]; a[0] = "bir"; a[1] = "iki"; a[2] = 0;
+  U8 **q = &a[0];
+  "%s %s\n", q[1], *(&a[0] + 1);
+  q++; *q = "uc";
+  "%s\n", a[1];
+  if (!a[2]) "null\n";
+  a[0]++; "%s %s\n", a[0], ++a[1];
+  P n; n.x = 3; n.name = "n";
+  P *d[1]; d[0] = &n;
+  "%d %s\n", d[0]->x, d[0]->name;
+  I64 k = 5; I64 *kp = &k; I64 **kpp = &kp;
+  **kpp = 9;
+  "%d\n", k;
+}
+F;
+U8 **h = MAlloc(16);
+h[0] = "e0"; h[1] = "e1";
+"%s %s\n", h[0], h[1];
+"#;
+        assert_eq!(
+            run(src),
+            "elma armut 0 m\niki iki\nuc\nnull\nir c\n3 n\n9\ne0 e1\n"
+        );
+    }
+
+    #[test]
     fn pointer_arith_array() {
         let src = r#"
 I64 a[3];
