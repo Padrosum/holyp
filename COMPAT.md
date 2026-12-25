@@ -35,6 +35,7 @@ holyp test compat
 | `hash.HC` | `HashGrow` / `HashRem` |
 | `include.HC` | `#include` |
 | `goto.HC` | `goto` instead of `continue` |
+| `fastpath.HC` | Narrow types, NaN compares, pointers and calls the VM runs on its fast path |
 
 Each file starts with `// expect:` (and optional `// args:` / `// stdin:`) and the expected stdout (trailing newline ignored).
 
