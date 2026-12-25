@@ -26,7 +26,7 @@ not this project ──► Gr* / DolDoc / inline asm / AOT ELF / sockets
 | **1.9** Leftover HolyC | Ternary `?:`. Aliases `I8i`…`U64i`. `#assert` (const-fold when possible). `#help_index` / `#help_file` ignored. Class member functions with implicit `this` and bare field names inside the method. `for (; i < n; i++)` parses |
 | **1.10** Prelude that does not stall | `HashGrow` when load is high; `HashRem` (tombstones). `StrLastOcc` / `StrNCpy`. `Files.HC` wrappers (`EnsureDir`, `FileCopy` / `FileMove` / `FileDel`). `compat/hash.HC` fills past the initial cap |
 
-Also: [`compat/`](compat/) is 23 files; `holyp test tools` includes stdin wc.
+Also: [`compat/`](compat/) is 24 files; `holyp test tools` includes stdin wc.
 
 ## Now
 
@@ -98,7 +98,7 @@ bu proje değil ──► Gr* / DolDoc / satır içi asm / AOT ELF / soket
 | **1.9** Kalan HolyC | `?:`, `I8i`…`U64i`, `#assert`, `#help_*`, class metodları + `this`, boş `for` init |
 | **1.10** Prelude | Hash büyüme + `HashRem`, `StrLastOcc` / `StrNCpy`, `Files.HC` sarmalayıcıları |
 
-`compat/` 23 dosya.
+`compat/` 24 dosya.
 
 ## Şimdi
 

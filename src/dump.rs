@@ -356,7 +356,7 @@ pub fn stack_effect(op: &Op) -> i32 {
         Op::Print(n) => -(*n as i32) - 1,
         Op::PutChars => -1,
         Op::AddrLocal(_) | Op::AddrGlobal(_) | Op::AddrFun(_) | Op::AddrUpvalue { .. } => 1,
-        Op::Load => 0,
+        Op::Load | Op::AsF64 => 0,
         Op::Store => -1,
         Op::PtrIdx => -1,
         Op::PtrOff(_) | Op::SetWidth { .. } => 0,

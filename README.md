@@ -33,7 +33,7 @@ This is **not** a TempleOS emulator and **not** a QEMU wrapper. It is a language
 
 ## Status
 
-**v1.10.0 Veronica** (`v1.10.0`) — HolyC subset with class methods, `?:`, `#assert`, host files (`Del` / `Copy` / `Move` / glob), growing `HashTable`, and a prelude that ships inside the binary. `compat/` has 23 files. CI also `cargo install`s the crate and runs `#include "Prelude.HC"`. Source of the README subset is stable across 1.x; bytecode is not frozen.
+**v1.10.0 Veronica** (`v1.10.0`) — HolyC subset with class methods, `?:`, `#assert`, host files (`Del` / `Copy` / `Move` / glob), growing `HashTable`, and a prelude that ships inside the binary. `compat/` has 24 files. CI also `cargo install`s the crate and runs `#include "Prelude.HC"`. Source of the README subset is stable across 1.x; bytecode is not frozen.
 
 | | |
 |---|---|
@@ -252,7 +252,7 @@ HolyC has no `continue`; use `goto`.
 | `src/dump.rs` | AST printer, annotated bytecode |
 | `src/testrun.rs` | `holyp test` runner |
 
-`cargo test` covers lexer cases, end-to-end programs (50 lib tests), and the 23-file [`compat/`](compat/) suite. CI also runs `holyp test tools` and a `cargo install --path .` smoke test.
+`cargo test` covers lexer cases, end-to-end programs (50 lib tests), and the 24-file [`compat/`](compat/) suite. CI also runs `holyp test tools` and a `cargo install --path .` smoke test.
 
 ## Released
 
@@ -328,7 +328,7 @@ Bu bir TempleOS öykünücüsü veya QEMU sarmalayıcısı **değildir**. Dil VM
 
 ### Durum
 
-**v1.10.0 Veronica** (`v1.10.0`) — class metodları, `?:`, `#assert`, host dosyaları, büyüyen `HashTable`, ikiliye gömülü prelude. `compat/` 23 dosya. CI `cargo install` + `#include "Prelude.HC"` duman testi. README’deki alt kümenin kaynağı 1.x boyunca kararlıdır; bayt kodu dondurulmaz.
+**v1.10.0 Veronica** (`v1.10.0`) — class metodları, `?:`, `#assert`, host dosyaları, büyüyen `HashTable`, ikiliye gömülü prelude. `compat/` 24 dosya. CI `cargo install` + `#include "Prelude.HC"` duman testi. README’deki alt kümenin kaynağı 1.x boyunca kararlıdır; bayt kodu dondurulmaz.
 
 | | |
 |---|---|
