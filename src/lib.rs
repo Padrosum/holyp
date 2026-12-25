@@ -869,4 +869,196 @@ Print("%d\n", p.Len2());
         .unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(out, "42\n");
     }
+
+    #[test]
+    fn string_literal_loop_constant_memory() {
+        let src = r#"
+U8 *Tag() { return "tag"; }
+I64 Sum(...) {
+  I64 j, t = 0;
+  for (j = 0; j < argc; j++)
+    t += argv[j];
+  return t;
+}
+I64 Tick(I64 n) {
+  U8 *buf = MAlloc(32);
+  I64 i, acc = 0;
+  for (i = 0; i < n; i++) {
+    U8 *p = "alpha";
+    acc += p[0] + "beta"[1];
+    acc += StrLen("gamma") + StrCmp("delta", "delta");
+    StrCpy(buf, "epsilon");
+    MemCpy(buf, "zeta", 5);
+    acc += StrLen(Tag()) + Sum(1, 2, 3);
+    if (i == 0)
+      Print("%s", "once");
+  }
+  Free(buf);
+  return acc;
+}
+"#;
+        let run_loop = |iters: i64| -> (usize, usize, usize, String) {
+            let prog = format!("{src}\nPrint(\"%d\", Tick({iters}));\n");
+            let c = compile_source(&prog, "direct.HC").unwrap();
+            let mut v = Vm::new_capture();
+            v.load_compiled(&c);
+            v.run_function(Rc::clone(&c.script)).unwrap();
+            (
+                v.heap_live_blocks(),
+                v.heap_live_bytes(),
+                v.heap_total_slots(),
+                v.captured,
+            )
+        };
+        let (b1, bytes1, slots1, _) = run_loop(100);
+        let (b2, bytes2, slots2, _) = run_loop(20_000);
+        assert_eq!(b1, b2, "live blocks grew across loop iterations");
+        assert_eq!(bytes1, bytes2, "live bytes grew across loop iterations");
+        assert_eq!(slots1, slots2, "heap slots grew across loop iterations");
+        assert!(b2 <= 16, "unexpectedly many literal blocks: {b2}");
+
+        // Direct check with repeated Print and print-sugar in a loop.
+        let print_loop = |iters: i64| -> (usize, usize, usize) {
+            let prog = format!(
+                r#"
+I64 i;
+for (i = 0; i < {iters}; i++) {{
+  Print("%s", "hi");
+  "ok";
+}}
+"#
+            );
+            let c = compile_source(&prog, "print.HC").unwrap();
+            let mut v = Vm::new_capture();
+            v.load_compiled(&c);
+            v.run_function(Rc::clone(&c.script)).unwrap();
+            (
+                v.heap_live_blocks(),
+                v.heap_live_bytes(),
+                v.heap_total_slots(),
+            )
+        };
+        assert_eq!(print_loop(50), print_loop(10_000));
+
+        // In a REPL session, loop memory within an eval is independent of iteration count.
+        let mut r = ReplSession::new_capture();
+        r.eval(src).unwrap();
+        let b0 = r.vm().heap_live_blocks();
+        r.eval("Tick(100)").unwrap();
+        let d1 = r.vm().heap_live_blocks() - b0;
+        let b1 = r.vm().heap_live_blocks();
+        r.eval("Tick(20000)").unwrap();
+        let d2 = r.vm().heap_live_blocks() - b1;
+        assert_eq!(d1, d2);
+        assert!(d2 <= 16, "unexpectedly many literal blocks in REPL: {d2}");
+    }
+
+    #[test]
+    fn alloc_free_and_free_literal_loop_constant_memory() {
+        let run_loop = |iters: i64| -> (usize, usize, usize) {
+            let src = format!(
+                r#"
+I64 i;
+for (i = 0; i < {iters}; i++) {{
+  U8 *s = StrPrint("n=%d", i);
+  Free(s);
+  U8 *m = MAlloc(32);
+  Free(m);
+  U8 *l = "ephemeral";
+  Free(l);
+}}
+"#
+            );
+            let compiled = compile_source(&src, "free_loop.HC").unwrap();
+            let mut vm = Vm::new_capture();
+            vm.load_compiled(&compiled);
+            vm.run_function(Rc::clone(&compiled.script)).unwrap();
+            (
+                vm.heap_live_blocks(),
+                vm.heap_live_bytes(),
+                vm.heap_total_slots(),
+            )
+        };
+        let s1 = run_loop(1_000);
+        let s2 = run_loop(20_000);
+        assert_eq!(s1, s2, "heap grew across alloc/free loop");
+        assert_eq!(s2.0, 1); // only the format string literal "%d" stays live
+    }
+
+    #[test]
+    fn free_literal_and_use_after_free() {
+        let src = r#"
+U8 *p = "hello";
+p[0] = 'H';
+Print("%s ", "hello");
+Free(p);
+Print("%s\n", "hello");
+"#;
+        assert_eq!(run(src), "Hello hello\n");
+
+        // Dereferencing the freed literal pointer must fail even after re-evaluating the literal.
+        let uaf = r#"
+U8 *p = "hello";
+Free(p);
+U8 *q = "hello";
+Print("%d %s\n", *p, q);
+"#;
+        let err = exec_source(uaf, "uaf.HC").unwrap_err().to_string();
+        assert!(err.contains("use after free"), "{err}");
+    }
+
+    #[test]
+    fn repl_literal_isolation_and_free() {
+        let mut r = ReplSession::new_capture();
+        r.eval(r#"U8 *a = "alpha";"#).unwrap();
+        r.eval(r#"U8 *b = "beta";"#).unwrap();
+        let out = r.eval(r#"Print("%s %s\n", a, b);"#).unwrap();
+        assert_eq!(out.stdout, "alpha beta\n");
+
+        // Freeing a literal in one chunk makes the freed pointer unreachable
+        // without breaking later evaluations of the same literal.
+        r.eval("Free(a);").unwrap();
+        let err = match r.eval("*a") {
+            Ok(_) => panic!("expected use after free"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("use after free"), "{err}");
+        let out = r.eval(r#"Print("%s\n", "alpha");"#).unwrap();
+        assert_eq!(out.stdout, "alpha\n");
+
+        // Repeated literal-free evaluations must not leak empty argv blocks.
+        r.eval("1 + 1").unwrap();
+        let before = (
+            r.vm().heap_live_blocks(),
+            r.vm().heap_live_bytes(),
+            r.vm().heap_total_slots(),
+        );
+        for _ in 0..200 {
+            let e = r.eval("1 + 1").unwrap();
+            assert_eq!(e.ans, "2");
+        }
+        let after = (
+            r.vm().heap_live_blocks(),
+            r.vm().heap_live_bytes(),
+            r.vm().heap_total_slots(),
+        );
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn compiled_reused_across_vms_isolates_literals() {
+        let src = r#"
+U8 *p = "abc";
+Print("%s ", p);
+p[0] = 'X';
+Print("%s\n", "abc");
+"#;
+        let compiled = compile_source(src, "reuse.HC").unwrap();
+        for _ in 0..3 {
+            let mut vm = Vm::new_capture();
+            vm.load_compiled(&compiled);
+            vm.run_function(Rc::clone(&compiled.script)).unwrap();
+            assert_eq!(vm.captured, "abc Xbc\n");
+        }
+    }
 }

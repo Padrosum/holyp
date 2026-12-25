@@ -37,6 +37,7 @@ holyp test compat
 | `goto.HC` | `goto` instead of `continue` |
 | `ptrtypes.HC` | Sign and `F64` through pointers, arrays and class fields |
 | `fastpath.HC` | Narrow types, NaN compares, pointers and calls the VM runs on its fast path |
+| `strlit.HC` | String literal reuse, C-like mutation persistence, `Free(literal)`, `StrCpy`, variadics |
 
 Each file starts with `// expect:` (and optional `// args:` / `// stdin:`) and the expected stdout (trailing newline ignored).
 
@@ -47,7 +48,7 @@ Each file starts with `// expect:` (and optional `// args:` / `// stdin:`) and t
 - Nested functions, `#exe {}` / `StreamPrint`
 - Script `argc`/`argv`, `GetChar` / `GetS`
 - Control flow listed in the README, including sub-switch `start:`/`end:`
-- Frame/global byte memory, heap pointers, interned `U8*` strings
+- Frame/global byte memory, heap pointers, interned `U8*` strings (each string literal constant is allocated once per chunk and reused as in C: writing into a literal mutates that buffer and persists for later evaluations of the same literal; calling `Free()` on a literal invalidates the freed pointer and causes later evaluations of that literal to allocate a fresh copy)
 - `#include` search path (including the embedded prelude) and the host ABI names (`SysOpen`, `FileRead`, `Now`, `Dir`, `Del`, `Copy`, …)
 - Prelude APIs in `prelude/` (`CQue`, `HashTable`, `StrICmp`, `Str2I64`, `DirLineCnt`, `HashRem`, …)
 

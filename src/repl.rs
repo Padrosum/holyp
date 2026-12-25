@@ -21,6 +21,7 @@ impl ReplSession {
     pub fn new_stdout() -> Self {
         let mut vm = Vm::new_stdout();
         vm.globals.insert("ans".into(), crate::value::Value::Nil);
+        let _ = vm.set_script_args(&[]);
         Self {
             sticky: Vec::new(),
             vm,
@@ -31,11 +32,16 @@ impl ReplSession {
     pub fn new_capture() -> Self {
         let mut vm = Vm::new_capture();
         vm.globals.insert("ans".into(), crate::value::Value::Nil);
+        let _ = vm.set_script_args(&[]);
         Self {
             sticky: Vec::new(),
             vm,
             capture: true,
         }
+    }
+
+    pub fn vm(&self) -> &Vm {
+        &self.vm
     }
 
     pub fn eval(&mut self, src: &str) -> Result<EvalOut> {
@@ -105,7 +111,6 @@ impl ReplSession {
         items.extend(to_run);
         let compiled = compile_program(&Program { items }).map_err(|e| e.with_source(src))?;
         self.vm.reload_compiled(&compiled, true);
-        let _ = self.vm.set_script_args(&[]);
         self.vm.captured.clear();
         if !compiled.exe_stdout.is_empty() {
             self.vm.write_str(&compiled.exe_stdout);
